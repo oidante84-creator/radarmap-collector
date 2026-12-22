@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: collect
@@ -64,3 +65,14 @@ jobs:
             elapsed=$(( $(date +%s) - started ))
             if [ "$elapsed" -lt 25 ]; then sleep $(( 25 - elapsed )); fi
           done
+
+      - name: Remove old completed workflow runs
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_RUN: ${{ github.run_id }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.status == \"completed\") | select(.id != $CURRENT_RUN) | .id" \
+            | xargs -r -n 1 -I{} gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/{}" >/dev/null
