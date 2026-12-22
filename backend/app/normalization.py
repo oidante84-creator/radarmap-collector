@@ -1,0 +1,181 @@
+"""Pure normalization helpers: turn a RawEvent into a fully-formed Event."""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta, timezone
+
+from .lifetime import ttl_minutes
+from .nlp.gazetteer import (
+    RU_REGION_CENTRES,
+    canonical_region,
+    country_for_region,
+    find_regions_in_text,
+    reverse_geocode,
+)
+from .schemas import Country, Event, EventStatus, EventType, RawEvent
+
+TYPE_TITLES = {
+    "air_raid_alert": "Воздушная тревога",
+    "uav_sighting": "БПЛА",
+    "missile_threat": "Ракетная опасность",
+    "air_defense": "Работа ПВО",
+    "strike": "Прилёт / удар",
+    "other": "Событие",
+}
+
+SUBTYPE_TITLES = {
+    "shahed": "Шахед",
+    "reconnaissance": "Разведывательный БПЛА",
+    "fpv": "FPV-дрон",
+    "cruise_missile": "Крылатая ракета",
+    "ballistic": "Баллистическая ракета",
+    "kab": "КАБ",
+    "balloon": "МВШ",
+    "artillery": "Артобстрел",
+    "airport_closed": "Аэропорт закрыт",
+    "bridge_closed": "Перекрытие движения",
+    "unknown": "",
+}
+
+
+# These sources publish real coordinates; text-based geocoding must never
+# override them when a locality name is ambiguous (e.g. Нововасилівка).
+COORD_SOURCES = (
+    "neptun.in.ua", "nasa_firms", "radar-map.ru", "alerts.com.ua",
+    "tzevaadom", "israel", "radar-russia.ru",
+)
+
+
+def source_has_coords(source: str) -> bool:
+    lowered = source.lower()
+    return any(name in lowered for name in COORD_SOURCES)
+
+
+def to_utc(value: datetime) -> datetime:
+    """Return an aware UTC datetime (SQLite drops offsets, so normalize first)."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def normalize(raw: RawEvent) -> Event:
+    """Validate, enrich and assign identity to a raw event."""
+    now = datetime.now(timezone.utc)
+    timestamp = to_utc(raw.timestamp) if raw.timestamp else now
+
+    lat, lon, geometry = raw.lat, raw.lon, raw.geometry
+    if geometry is not None and geometry.type == "Point" and len(geometry.coordinates) == 2:
+        lon, lat = float(geometry.coordinates[0]), float(geometry.coordinates[1])
+
+    if lat is not None and not -90 <= lat <= 90:
+        raise ValueError(f"invalid latitude: {lat}")
+    if lon is not None and not -180 <= lon <= 180:
+        raise ValueError(f"invalid longitude: {lon}")
+
+    subtype_title = SUBTYPE_TITLES.get(raw.subtype.value, "")
+    base_title = subtype_title or TYPE_TITLES.get(raw.event_type.value, "Событие")
+    region = raw.region.strip()
+    scope = raw.metadata.get("scope") or (
+        "district" if "район" in region.lower() or (raw.lat is not None and raw.lon is not None)
+        else "oblast"
+    )
+    country = Country(country_for_region(region, raw.country.value))
+    metadata = dict(raw.metadata)
+    if lat is None and lon is None and geometry is None:
+        # Highway/route reports often name no settlement. Keep the source
+        # wording in the feed, but never draw a marker at (0,0).
+        metadata["no_map"] = True
+        lat, lon = 0.0, 0.0
+    # One report may name several territories ("Брянская, Курская,
+    # Орловская области"). Keep all of them so every region is drawn.
+    territories = find_regions_in_text(raw.raw_text or "", country.value, region)
+    if territories and not metadata.get("regions"):
+        metadata["regions"] = territories
+    if source_has_coords(raw.source) and lat is not None and lon is not None:
+        # Coordinates from the source are authoritative. Use the map's
+        # polygons to resolve the real oblast/district, not an ambiguous
+        # locality name that may exist in several regions.
+        metadata["geo_source"] = True
+        zone = reverse_geocode(lat, lon)
+        if zone:
+            looks_like_region = any(
+                word in region.lower() for word in (
+                    "область", "край", "республіка", "республика", "округ",
+                )
+            ) or region in RU_REGION_CENTRES
+            if region and not looks_like_region:
+                metadata["locality"] = region
+            region = zone["region"]
+            # Keep the source country label (UA/RU) even for disputed regions.
+            if zone["district"]:
+                metadata.setdefault("district", zone["district"])
+    title = f"{base_title} — {region}" if region else base_title
+
+    # Lifetime depends on the icon kind, not on the source country.
+    # Cancellations are handled by the message ledger, not by a timer.
+    fade = raw.metadata.get("fade") or (
+        "timeout" if raw.event_type in {EventType.UAV_SIGHTING, EventType.AIR_DEFENSE}
+        else "explicit"
+    )
+    ttl = ttl_minutes(
+        raw.event_type.value, raw.subtype.value,
+        str(raw.metadata.get("chain_type") or ""), raw.confidence,
+        raw.source, raw.metadata, raw.metadata.get("fade_ttl"), raw.raw_text or "",
+    )
+    expires_at = None
+    if not raw.metadata.get("cancellation") and ttl > 0:
+        expires_at = timestamp + timedelta(minutes=ttl)
+
+    return Event(
+        **raw.model_dump(exclude={
+            "timestamp", "lat", "lon", "geometry", "region", "country", "scope", "metadata",
+        }),
+        metadata=metadata,
+        timestamp=timestamp,
+        scope=scope,
+        country=country,
+        status=EventStatus.ACTIVE,
+        expires_at=expires_at,
+        lat=lat,
+        lon=lon,
+        geometry=geometry,
+        region=region,
+        title=title,
+    )
+
+
+def report_key(
+    source: str,
+    external_id: str = "",
+    raw_text: str = "",
+    region: str = "",
+    country: str = "",
+) -> str:
+    """Stable identity of one source report, used to load only new messages.
+
+    Many sources do not expose a message id (all-clear reports, HTML feeds), so
+    fall back to the normalized text plus its geozone. The source is always part
+    of the key: two sources reporting the same incident are two distinct reports
+    and must both be kept. The timestamp is deliberately excluded — relative
+    timestamps drift between polls and would make every report look new.
+    """
+    identity = (external_id or "").strip()
+    if not identity:
+        identity = "|".join(
+            [
+                (region or "").strip().lower(),
+                " ".join((raw_text or "").split()).lower(),
+            ]
+        )
+    return "|".join([source, identity, (country or "").strip().lower()])
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance between two points in kilometres."""
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
