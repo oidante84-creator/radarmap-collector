@@ -2,7 +2,8 @@ name: Collect and publish encrypted Radar Map data
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    # Long-running job loops every ~30 s; hourly schedule restarts it.
+    - cron: '0 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,8 +16,9 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
+    timeout-minutes: 58
     steps:
-      - name: Checkout private collector
+      - name: Checkout collector
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -32,32 +34,33 @@ jobs:
           pip install -q fastapi 'uvicorn[standard]' pydantic pydantic-settings \
             'SQLAlchemy>=2.0,<3.0' 'httpx[socks]>=0.27,<1.0' redis
 
-      - name: Collect sources
+      - name: Publish encrypted snapshot every 20-40 seconds
         env:
           DATABASE_URL: sqlite:///./data/events.db
           EVENT_BUS: memory
           NLP_MODEL_DECISIONS: 'true'
-        run: |
-          mkdir -p data site/data
-          python tools/github_collector.py --data-dir site/data --wait-seconds 180
-
-      - name: Encrypt public bundle
-        env:
           RADAR_DATA_KEY: ${{ secrets.RADAR_DATA_KEY }}
-        run: |
-          python tools/encrypt_publish.py --data-dir site/data --out pub/data \
-            --key "${RADAR_DATA_KEY:-}"
-
-      - name: Push encrypted files to public repo
-        env:
           PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
           PUBLIC_REPO: oidante84-creator/radarmap-data
         run: |
-          echo "Radar Map encrypted data" > pub/index.html
-          cd pub
-          git init -b gh-pages
-          git config user.email "radarmap-bot@users.noreply.github.com"
-          git config user.name "Radar Map Bot"
-          git add -A
-          git commit -m "Encrypted snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
-          git push -f "https://${PUBLIC_REPO_TOKEN}@github.com/${PUBLIC_REPO}.git" HEAD:gh-pages
+          mkdir -p data site/data
+          cd "$GITHUB_WORKSPACE"
+          for i in $(seq 1 120); do
+            started=$(date +%s)
+            python tools/github_collector.py --data-dir site/data --wait-seconds 30 || true
+            python tools/encrypt_publish.py --data-dir site/data --out pub/data \
+              --key "${RADAR_DATA_KEY:-}"
+            echo "Radar Map encrypted data" > pub/index.html
+            (
+              cd pub
+              git init -q -b gh-pages
+              git config user.email "radarmap-bot@users.noreply.github.com"
+              git config user.name "Radar Map Bot"
+              git add -A
+              git commit -q -m "Encrypted snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+              git push -q -f "https://${PUBLIC_REPO_TOKEN}@github.com/${PUBLIC_REPO}.git" HEAD:gh-pages
+            )
+            echo "iteration $i done at $(date -u +%H:%M:%S)"
+            elapsed=$(( $(date +%s) - started ))
+            if [ "$elapsed" -lt 25 ]; then sleep $(( 25 - elapsed )); fi
+          done
