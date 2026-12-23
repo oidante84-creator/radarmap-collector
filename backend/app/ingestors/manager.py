@@ -127,16 +127,18 @@ class IngestorManager:
             try:
                 raw_events = await ingestor.fetch()
                 processed = await self._process(raw_events)
-                try:
-                    state_markers = await ingestor.fetch_state()
-                    with SessionLocal() as db:
-                        EventRepository(db).sync_state(ingestor.name, state_markers)
-                except Exception as exc:
-                    logger.debug("state snapshot failed for %s: %s", ingestor.name, exc)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception("ingestor %s failed: %s", ingestor.name, exc)
+            try:
+                state_markers = await ingestor.fetch_state()
+                with SessionLocal() as db:
+                    EventRepository(db).sync_state(ingestor.name, state_markers)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("state snapshot failed for %s: %s", ingestor.name, exc)
             finally:
                 processing_state.exit(processed)
                 self._bootstrapped.add(ingestor.name)
