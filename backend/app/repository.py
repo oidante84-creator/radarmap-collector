@@ -713,8 +713,14 @@ class EventRepository:
         # the two do not overlap: MapView's pointEvents already offsets
         # markers that share coordinates.
         result: list[Event] = list(state_events)
+        seen = {event.id for event in result}
         for row in self.db.scalars(q).all():
             event = _row_to_event(row)
+            # In cloud mode the snapshot already carries state markers; prefer
+            # live synthesized state rows when both exist, never draw twice.
+            if event.id in seen:
+                continue
+            seen.add(event.id)
             result.append(event)
         result.sort(key=lambda item: item.timestamp, reverse=True)
         return result[:filters.limit]
