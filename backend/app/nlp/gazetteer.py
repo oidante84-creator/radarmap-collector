@@ -1147,6 +1147,17 @@ def region_from_slug(slug: str) -> str:
     return _region_slug_index().get(slug.lower().strip(), "")
 
 
+# District centres absent from the geoBoundaries ADM2 index (name mismatches).
+_DISTRICT_FALLBACK: dict[str, tuple[float, float, str]] = {
+    "вачский район": (55.8056, 42.5944, "Нижегородская область"),
+    "шуйский район": (56.8525, 41.3717, "Ивановская область"),
+    "ефремовский район": (53.3086, 38.0806, "Тульская область"),
+    "южский район": (56.9886, 41.9931, "Ивановская область"),
+    "рузский район": (55.7034, 36.2840, "Московская область"),
+    "буйский район": (58.4833, 41.5333, "Костромская область"),
+}
+
+
 def geocode_point(
     name: str, region: str | None = None, prefer_country: str | None = None,
 ) -> tuple[float, float] | None:
@@ -1174,6 +1185,10 @@ def geocode_point(
     district = find_district(name, region, prefer_country=prefer_country)
     if district:
         return district.lat, district.lon
+    fallback = _DISTRICT_FALLBACK.get(key)
+    if fallback and (not region or normalize_text(canonical_region(fallback[2]))
+                     == normalize_text(canonical_region(region))):
+        return fallback[0], fallback[1]
     return None
 
 
