@@ -68,10 +68,14 @@ def _write_events(events: list[Event]) -> None:
                         value = None
                 row[name] = value
         rows.append(row)
-    # GitHub bundle can contain duplicate state ids; keep the latest copy.
+    # GitHub bundle can contain duplicate state ids; keep the freshest copy.
     unique = {}
     for row in rows:
-        unique[row["id"]] = row
+        current = unique.get(row["id"])
+        if current is None or (row.get("timestamp") or datetime.min.replace(tzinfo=timezone.utc)) >= (
+            current.get("timestamp") or datetime.min.replace(tzinfo=timezone.utc)
+        ):
+            unique[row["id"]] = row
     rows = list(unique.values())
     with engine.begin() as connection:
         connection.exec_driver_sql("PRAGMA cache_size = -16000")
