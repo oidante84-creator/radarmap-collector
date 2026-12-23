@@ -14,6 +14,8 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..database import SessionLocal, get_db
 from ..events import event_bus, make_snapshot
+from ..version import APP_VERSION, APP_BUILD
+from ..cloud import cloud_index, cloud_status
 from ..nlp.classifier import model_info
 from ..nlp.templates import stats as template_stats
 from ..nlp.ocr import stats as ocr_stats
@@ -103,6 +105,8 @@ def sources(request: Request):
 def config():
     return {
         "app_name": settings.app_name,
+        "version": APP_VERSION,
+        "build": APP_BUILD,
         "disclaimer": "Неофициальная карта. Данные из открытых источников могут быть неточными и опаздывать. Не используйте для принятия решений.",
         "data_mode": "real",
         "realtime_transport": "websocket",
@@ -110,6 +114,12 @@ def config():
         "max_active_age_hours": settings.max_active_age_hours,
         "nlp_model": model_info(),
         "nlp_templates": template_stats(),
+        "cloud_mode": bool(get_settings().cloud_url),
+        "cloud_url": get_settings().cloud_url,
+        "cloud_updated_at": (cloud_index().get("generated_at")
+                             or cloud_status().get("last_sync")),
+        "cloud_last_sync": cloud_status().get("last_sync"),
+        "cloud_error": cloud_status().get("last_error"),
         "nlp_model_decisions": os.environ.get("NLP_MODEL_DECISIONS", "false").lower() == "true",
     }
 
