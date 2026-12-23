@@ -65,9 +65,14 @@ def load_previous(data_dir: Path) -> int:
         events = []
         for item in payload:
             try:
-                events.append(Event(**item))
+                event = Event(**item)
             except Exception:
                 continue
+            # State markers are synthesized from state_rows on every read;
+            # never persist them into the events table or they duplicate.
+            if event.id.startswith("state-") or (event.metadata or {}).get("map_state"):
+                continue
+            events.append(event)
         _write_events(events)
         return len(events)
     except Exception as exc:
@@ -120,6 +125,14 @@ def read_state() -> tuple[list, list]:
 
 
 def write_plain(data_dir: Path, events: list, messages: list, manager: IngestorManager) -> dict:
+    # The snapshot must contain each event/state id exactly once, with the
+    # freshest state winning.
+    unique = {}
+    for event in events:
+        current = unique.get(event.id)
+        if current is None or event.timestamp >= current.timestamp:
+            unique[event.id] = event
+    events = list(unique.values())
     payload = [serialize(event, compact=True) for event in events]
     data_dir.mkdir(parents=True, exist_ok=True)
     compressed = gzip.compress(
