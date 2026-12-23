@@ -5,8 +5,11 @@ Endpoint: https://radar-map.ru/api/state (public JSON, no token).
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 from ..nlp.extractor import extract_event, parse_published
 from ..nlp.gazetteer import RU_REGION_CENTRES, canonical_region, find_region, reverse_geocode
@@ -50,9 +53,35 @@ class RadarMapRuIngestor(Ingestor):
     health_url = STATE_URL
 
     def __init__(self) -> None:
-        super().__init__(12)
+        super().__init__(20)
         self._flagged_regions: set[str] = set()
         self._last_state_data: dict = {}
+
+    @staticmethod
+    def _cache_path() -> Path:
+        return Path(os.environ.get("RM_STATE_CACHE", "site/data/rm_state.json"))
+
+    def load_state_cache(self, path: Path | None = None) -> None:
+        """Keep the last successful zone snapshot across restarts and 503s."""
+        if self._last_state_data:
+            return
+        try:
+            data = json.loads((path or self._cache_path()).read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("regions"):
+                self._last_state_data = data
+        except Exception:
+            pass
+
+    def _save_state_cache(self, data: dict) -> None:
+        try:
+            path = self._cache_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                           encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            pass
 
     async def fetch(self) -> list[RawEvent]:
         try:
@@ -62,8 +91,10 @@ class RadarMapRuIngestor(Ingestor):
             response.raise_for_status()
             data = response.json()
             self._last_state_data = data
+            self._save_state_cache(data)
         except Exception as exc:
             logger.warning("radar-map.ru fetch failed: %s", exc)
+            self.load_state_cache()
             return []
 
         events: list[RawEvent] = []
@@ -206,6 +237,8 @@ class RadarMapRuIngestor(Ingestor):
 
     async def fetch_state(self) -> list[StateMarker]:
         """Read radar-map.ru's own rendered zones (regions, districts, cities)."""
+        if not self._last_state_data:
+            self.load_state_cache()
         data = self._last_state_data
         markers: list[StateMarker] = []
         now = datetime.now(timezone.utc)
