@@ -288,13 +288,14 @@ class IngestorManager:
             logger.warning("snapshot publish failed: %s", exc)
 
     async def _cloud_loop(self) -> None:
-        from ..cloud import sync_once
+        from ..cloud import cloud_failed, sync_once
         while self._running:
             try:
                 await sync_once()
             except Exception as exc:
+                cloud_failed(str(exc))
                 logger.warning("cloud sync failed: %s", exc)
-            await asyncio.sleep(60)
+            await asyncio.sleep(10)
 
     async def _cleanup_loop(self) -> None:
         gc_hour = 0
