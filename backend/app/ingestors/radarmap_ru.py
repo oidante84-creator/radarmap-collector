@@ -8,11 +8,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ..nlp.extractor import extract_event, parse_published
-from ..nlp.gazetteer import RU_REGION_CENTRES, canonical_region, find_region, reverse_geocode
+from ..nlp.gazetteer import (
+    RU_REGION_CENTRES, canonical_region, find_region, geocode_point, reverse_geocode,
+)
 from ..schemas import Country, EventSubtype, EventType, RawEvent
 from ..state import StateMarker
 from .base import Ingestor
@@ -290,9 +293,22 @@ class RadarMapRuIngestor(Ingestor):
             )
             if district_stamp is None:
                 continue
+            # District flags carry no coordinates in the source JSON. Resolve
+            # the district/town centre instead of falling back to the oblast
+            # centre in _state_events(), which stacked every district icon on
+            # one point (Kaluga, Smolensk, Tver, ...).
+            clean = re.sub(r"\s*\([^)]*\)\s*", " ", name).strip()
+            point = geocode_point(clean, region, "RU") or geocode_point(name, region, "RU")
+            if point is None:
+                continue
+            lat, lon = point
+            zone = reverse_geocode(lat, lon)
+            if zone and region and canonical_region(zone["region"]) != canonical_region(region):
+                continue
             markers.append(StateMarker(
                 source=self.name, geo_key=f"RU|{region}|{name}", threat=threat,
                 scope="district", region=region, district=name,
+                lat=lat, lon=lon,
                 stamp=district_stamp,
                 fade_ttl=fade_ttl,
                 base_opacity=0.5 if flags.get("attention") or flags.get("bplaDim") else 1.0,
