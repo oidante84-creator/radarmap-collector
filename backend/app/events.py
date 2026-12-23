@@ -40,7 +40,7 @@ class Subscription:
 
     def __init__(self, bus: "EventBus") -> None:
         self._bus = bus
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=8)
         self._open = True
         bus._register(self._queue)
 
