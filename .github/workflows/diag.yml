@@ -6,8 +6,16 @@ jobs:
     timeout-minutes: 5
     steps:
       - run: |
-          for i in 1 2 3; do
-            curl -sS -m 30 -o /dev/null -w "attempt $i code=%{http_code} bytes=%{size_download} time=%{time_total}\n" \
-              -H "User-Agent: Mozilla/5.0 (compatible; RadarMap/1.0; OSINT aggregator)" \
-              https://radar-map.ru/api/state || echo "attempt $i FAILED"
-          done
+          pip install -q httpx
+          python3 -c '
+          import httpx,time
+          u="https://radar-map.ru/api/state"
+          h={"User-Agent":"Mozilla/5.0 (compatible; RadarMap/1.0; OSINT aggregator)","Accept":"application/json,text/html;q=0.9,*/*;q=0.8"}
+          for i in range(3):
+            t=time.monotonic()
+            try:
+              r=httpx.get(u,timeout=30,headers=h,follow_redirects=True)
+              print("attempt",i,r.status_code,len(r.content),round(time.monotonic()-t,2),r.text[:80],flush=True)
+            except Exception as e:
+              print("attempt",i,"ERR",repr(e),round(time.monotonic()-t,2),flush=True)
+          '
