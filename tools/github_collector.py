@@ -211,6 +211,10 @@ async def run_loop(data_dir: Path, pub_dir: Path, manager: IngestorManager,
     if not restored:
         restored = restore_from_github(data_dir, key, token)
     print("restored previous events:", restored, flush=True)
+    for ingestor in manager.ingestors:
+        loader = getattr(ingestor, "load_state_cache", None)
+        if loader:
+            loader(data_dir / "rm_state.json")
     init_pub_repo(pub_dir)
     await manager.start()
     try:
