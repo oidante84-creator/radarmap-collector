@@ -35,6 +35,16 @@ jobs:
           pip install -q fastapi 'uvicorn[standard]' pydantic pydantic-settings \
             'SQLAlchemy>=2.0,<3.0' 'httpx[socks]>=0.27,<1.0' redis
 
+      - name: Prune old completed runs at start
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_RUN: ${{ github.run_id }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.status == \"completed\") | select(.id != $CURRENT_RUN) | .id" \
+            | xargs -r -n 1 -I{} gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/{}" >/dev/null
+
       - name: Publish encrypted snapshot every 20-40 seconds
         env:
           DATABASE_URL: sqlite:///./data/events.db
