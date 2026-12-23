@@ -1,0 +1,19 @@
+name: diag
+on: workflow_dispatch
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          python3 - <<'PYEOF'
+          import httpx,time
+          u="https://radar-map.ru/api/state"
+          for i in range(3):
+            t=time.monotonic()
+            try:
+              r=httpx.get(u,timeout=30,headers={"User-Agent":"Mozilla/5.0 (compatible; RadarMap/1.0; OSINT aggregator)","Accept":"application/json,text/html;q=0.9,*/*;q=0.8"})
+              print("attempt",i,r.status_code,len(r.content),round(time.monotonic()-t,2),r.text[:120],flush=True)
+            except Exception as e:
+              print("attempt",i,"ERR",repr(e),round(time.monotonic()-t,2),flush=True)
+          PYEOF
