@@ -20,15 +20,8 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app.crypto import CLOUD_KEY, encrypt_bytes  # noqa: E402
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data-dir", default="site/data")
-    parser.add_argument("--out", default="pub/data")
-    parser.add_argument("--key", default=CLOUD_KEY)
-    args = parser.parse_args()
-
-    key = args.key or CLOUD_KEY
-    src, dst = Path(args.data_dir), Path(args.out)
+def encrypt_bundle(src: Path, dst: Path, key: str = CLOUD_KEY) -> dict:
+    """Encrypt the plain snapshot/history into a self-contained public bundle."""
     dst.mkdir(parents=True, exist_ok=True)
     index = json.loads((src / "index.json").read_text(encoding="utf-8"))
     events = json.loads(gzip.decompress((src / "snapshot.json.gz").read_bytes()).decode("utf-8"))
@@ -57,6 +50,18 @@ def main() -> int:
     (dst / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8"
     )
+    (dst.parent / "index.html").write_text("Radar Map encrypted data\n", encoding="utf-8")
+    return manifest
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", default="site/data")
+    parser.add_argument("--out", default="pub/data")
+    parser.add_argument("--key", default=CLOUD_KEY)
+    args = parser.parse_args()
+
+    manifest = encrypt_bundle(Path(args.data_dir), Path(args.out), args.key or CLOUD_KEY)
     print("encrypted:", json.dumps(manifest), flush=True)
     return 0
 
