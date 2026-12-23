@@ -6,6 +6,7 @@ If a source is unreachable directly, an optional AmneziaWG SOCKS5 proxy is used.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import time
@@ -56,6 +57,15 @@ async def fetch_url(url: str, *, headers: dict[str, str] | None = None, timeout:
             _last_success[url] = datetime.now(timezone.utc)
             _vpn_used[url] = False
             return response
+        if response.status_code == 503:
+            # Upstream rate-limiting is often a single transient response.
+            await asyncio.sleep(1)
+            retry = await _request(url, request_headers, timeout, None)
+            if retry.status_code == 200:
+                _last_success[url] = datetime.now(timezone.utc)
+                _vpn_used[url] = False
+                return retry
+            response = retry
     except Exception:
         pass
 
