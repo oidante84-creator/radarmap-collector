@@ -430,7 +430,9 @@ class EventRepository:
         if not effective_active:
             status = EventStatus.CANCELLED
         else:
-            last_active = _aware(max(message.timestamp for message in active_messages))
+            last_active = _aware(max(
+                (message.timestamp for message in active_messages), default=displayed.timestamp
+            ))
             expires_at = last_active + timedelta(minutes=ttl)
             age_minutes = (now - last_active).total_seconds() / 60
             if age_minutes >= ttl:
@@ -447,7 +449,7 @@ class EventRepository:
         row.description = displayed.raw_text[:400]
         # The feed must show when the situation was first reported, not the
         # time of the last confirmation joined to this chain.
-        first_report = min(active_messages, key=lambda m: _aware(m.timestamp))
+        first_report = min(active_messages or messages, key=lambda m: _aware(m.timestamp))
         row.timestamp = _aware(first_report.timestamp)
         row.source = displayed.source
         row.region = displayed.region or row.region
