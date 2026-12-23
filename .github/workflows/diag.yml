@@ -6,7 +6,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - run: |
-          python3 - <<'PYEOF'
+          python3 -c '
           import httpx,time
           u="https://radar-map.ru/api/state"
           for i in range(3):
@@ -16,4 +16,4 @@ jobs:
               print("attempt",i,r.status_code,len(r.content),round(time.monotonic()-t,2),r.text[:120],flush=True)
             except Exception as e:
               print("attempt",i,"ERR",repr(e),round(time.monotonic()-t,2),flush=True)
-          PYEOF
+          '
