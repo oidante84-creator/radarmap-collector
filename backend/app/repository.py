@@ -610,14 +610,18 @@ class EventRepository:
             # 8+ hours while the source kept them on its own map.
             threat = row.threat
             base = row.base_opacity or 1.0
+            # A state marker is only current while its original source
+            # timestamp is inside the source's own TTL (same rule for all
+            # countries/sources; never forge freshness from wall-clock time).
+            ttl = float(row.fade_ttl or 0)
+            age = (now_utc - _aware(row.stamp)).total_seconds() / 60
+            if ttl > 0 and age >= ttl:
+                continue
             if threat == "balloon":
                 # Balloon/MВШ reports usually have no explicit all-clear. Fade
                 # them smoothly from the source timestamp: full strength for
                 # the first half of the source TTL, linear fade over the rest.
                 ttl = float(row.fade_ttl or 120)
-                age = (now_utc - _aware(row.stamp)).total_seconds() / 60
-                if age >= ttl:
-                    continue
                 hold = ttl * 0.5
                 decay = 1.0 if age <= hold else max(0.0, 1 - (age - hold) / max(1.0, ttl - hold))
                 opacity = round(min(1.0, max(0.0, base * decay)), 3)
