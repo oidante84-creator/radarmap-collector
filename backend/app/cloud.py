@@ -168,9 +168,11 @@ async def sync_once() -> int:
     events = []
     for item in payload:
         try:
-            events.append(Event(**item))
+            event = Event(**item)
         except Exception:
             continue
+        if event.is_relevant():
+            events.append(event)
     _write_events(events)
     _INDEX = index
     _LAST_SYNC = datetime.now(timezone.utc).isoformat()
