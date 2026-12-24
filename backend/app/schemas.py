@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
 
@@ -103,27 +103,39 @@ class Event(RawEvent):
             raise ValueError("event must have either coordinates or geometry")
         return self
 
-    def is_relevant(self, now: datetime | None = None) -> bool:
+    def is_relevant(self, now: datetime | None = None, include_feed: bool = False) -> bool:
         """True while this event is still current (not cancelled or expired).
 
-        Used by every platform's live cache/snapshot so archived and faded
-        reports stay in history instead of accumulating on the map and in the
-        feed.
+        Map snapshots use include_feed=False (only active threat markers and
+        state layers). The feed/API uses include_feed=True so informational
+        source messages and all-clear wording stay visible in the ledger
+        without drawing anything on the map.
         """
-        if self.status != EventStatus.ACTIVE:
-            return False
-        if self.opacity <= 0:
-            return False
-        if self.metadata.get("cancellation") or self.metadata.get("no_map"):
-            return False
-        if self.metadata.get("informational"):
-            return False
+        now = now or datetime.now(timezone.utc)
         # Machine dict/JSON reprs are never valid source messages.
         text = (self.raw_text or "").lstrip()
         if text.startswith("{") or "'changed':" in text or '"changed":' in text:
             return False
+        timestamp = self.timestamp or self.created_at
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        if now - timestamp > timedelta(hours=24):
+            return False
+        meta = self.metadata or {}
+        if include_feed and (
+            meta.get("feed_only")
+            or meta.get("informational")
+            or meta.get("feed_only_cancel")
+            or meta.get("cancellation")
+        ):
+            return self.status in {EventStatus.ACTIVE, EventStatus.FADED}
+        if self.status != EventStatus.ACTIVE:
+            return False
+        if self.opacity <= 0:
+            return False
+        if meta.get("cancellation") or meta.get("no_map") or meta.get("informational"):
+            return False
         if self.expires_at is not None:
-            now = now or datetime.now(timezone.utc)
             expires = self.expires_at
             if expires.tzinfo is None:
                 expires = expires.replace(tzinfo=timezone.utc)
@@ -213,6 +225,8 @@ class EventFilters(BaseModel):
     # Live cache/API/WebSocket return only still-relevant events; history is
     # served separately via /api/history.
     include_inactive: bool = False
+    # Also include informational feed-only source messages (never drawn on map).
+    include_feed: bool = False
 
 
 class Stats(BaseModel):
