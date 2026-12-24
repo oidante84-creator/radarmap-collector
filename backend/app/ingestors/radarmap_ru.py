@@ -90,12 +90,13 @@ class RadarMapRuIngestor(Ingestor):
     async def fetch(self) -> list[RawEvent]:
         try:
             response = await fetch_changed(STATE_URL, timeout=30)
+            print("radarmap fetch_changed:", response.status_code if response is not None else None,
+                  len(response.content) if response is not None else 0, flush=True)
             if response is None:
-                logger.info("radar-map.ru: unchanged payload")
                 return []
             response.raise_for_status()
             data = response.json()
-            logger.info("radar-map.ru: loaded %d recent_messages", len(data.get("recent_messages") or []))
+            print("radarmap messages:", len(data.get("recent_messages") or []), flush=True)
             self._last_state_data = data
             self._save_state_cache(data)
         except Exception as exc:
