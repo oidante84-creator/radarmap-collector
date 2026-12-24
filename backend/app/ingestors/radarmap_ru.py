@@ -5,6 +5,7 @@ Endpoint: https://radar-map.ru/api/state (public JSON, no token).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -143,6 +144,36 @@ class RadarMapRuIngestor(Ingestor):
                 event.external_id = f"rm-msg-{msg.get('msg_id')}"
                 event.metadata["source_label"] = msg.get("source_label", "")
                 events.append(event)
+            else:
+                # Informational source publications ("Всё хорошо", "Учения",
+                # morning summaries) belong in the feed for all countries and
+                # sources, never on the map as threat markers or shading.
+                located = find_region(text)
+                region = canonical_region(located[0]) if located else ""
+                events.append(RawEvent(
+                    event_type=EventType.OTHER,
+                    subtype=EventSubtype.UNKNOWN,
+                    country=Country.RU,
+                    external_id="rm-info-" + str(
+                        msg.get("msg_id") or hashlib.md5(text.encode("utf-8")).hexdigest()[:12]
+                    ),
+                    region=region,
+                    lat=located[1] if located else 0.0,
+                    lon=located[2] if located else 0.0,
+                    description=text[:400],
+                    source=source,
+                    source_url=self.source_site,
+                    confidence=0.6,
+                    timestamp=stamp,
+                    raw_text=text,
+                    metadata={
+                        "informational": True,
+                        "no_map": True,
+                        "feed_only": True,
+                        "source_label": msg.get("source_label", ""),
+                        "channel": msg.get("channel", ""),
+                    },
+                ))
 
         # 2. Cities with active flags give precise point coordinates.
         for city in data.get("cities", [])[:500]:
