@@ -171,7 +171,7 @@ async def sync_once() -> int:
             event = Event(**item)
         except Exception:
             continue
-        if event.is_relevant():
+        if event.is_relevant(include_feed=True):
             events.append(event)
     _write_events(events)
     _INDEX = index
