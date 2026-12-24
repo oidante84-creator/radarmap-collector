@@ -35,18 +35,47 @@ TIME_RE = re.compile(r'feed-time[^>]*>(.*?)</span>', re.S)
 TEXT_RE = re.compile(r'feed-text">(.*?)</div>', re.S)
 SOURCE_RE = re.compile(r'feed-source">(.*?)</div>', re.S)
 TAG_RE = re.compile(r"<[^>]+>")
-MINUTES_RE = re.compile(r"(\d+)\s*мин")
+MINUTES_RE = re.compile(r"(\d+)\s*(?:мин|минут)", re.IGNORECASE)
+HOURS_RE = re.compile(r"(\d+)\s*(?:ч|час)", re.IGNORECASE)
+DAYS_RE = re.compile(r"(\d+)\s*(?:дн|ден|сут)", re.IGNORECASE)
+CLOCK_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+MSK = timezone(timedelta(hours=3))
 
 
 def clean(value: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(TAG_RE.sub(" ", value))).strip()
 
 
-def parse_age(value: str) -> datetime:
-    match = MINUTES_RE.search(value)
-    minutes = int(match.group(1)) if match else 0
-    moment = datetime.now(timezone.utc) - timedelta(minutes=minutes)
-    return moment.replace(second=0, microsecond=0)
+def parse_age(value: str) -> datetime | None:
+    """Resolve the feed's relative/absolutetime to the original UTC moment.
+
+    The feed publishes labels such as "9 ч назад", "15 мин назад" or "12:31".
+    Previously only minutes were matched, so every hours-old message got
+    timestamp = now and appeared as a fresh event on the map.
+    """
+    now = datetime.now(timezone.utc)
+    lowered = value.lower()
+    minute = MINUTES_RE.search(lowered)
+    hour = HOURS_RE.search(lowered)
+    day = DAYS_RE.search(lowered)
+    if day:
+        delta = timedelta(days=int(day.group(1)))
+    elif hour:
+        delta = timedelta(hours=int(hour.group(1)))
+    elif minute:
+        delta = timedelta(minutes=int(minute.group(1)))
+    else:
+        clock = CLOCK_RE.search(lowered)
+        if not clock:
+            return None
+        hh, mm = int(clock.group(1)), int(clock.group(2))
+        if hh > 23 or mm > 59:
+            return None
+        local = datetime.now(MSK).replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if local > datetime.now(MSK):
+            local -= timedelta(days=1)
+        delta = now - local.astimezone(timezone.utc)
+    return (now - delta).replace(second=0, microsecond=0)
 
 
 class BplaAlertIngestor(Ingestor):
@@ -82,7 +111,10 @@ class BplaAlertIngestor(Ingestor):
             time_match = TIME_RE.search(block)
             if not time_match:
                 continue
-            stamp = parse_age(clean(time_match.group(1)))
+            source_time = clean(time_match.group(1))
+            stamp = parse_age(source_time)
+            if stamp is None:
+                continue
             source_match = SOURCE_RE.search(block)
             sender = clean(source_match.group(1)) if source_match else self.source
             # The HTML feed has no message ids and relative timestamps drift
@@ -151,6 +183,7 @@ class BplaAlertIngestor(Ingestor):
                                 "no_map": True,
                                 "clear_region": True,
                                 "cancel_threat": cancel_threat,
+                                "source_time": source_time,
                             },
                         )
                     )
@@ -182,6 +215,7 @@ class BplaAlertIngestor(Ingestor):
                     "fade_ttl": 90 if is_danger else 30,
                     "chain_type": "uav_district_danger" if is_danger else "",
                     "scope": scope,
+                    "source_time": source_time,
                 }
                 if district_name:
                     metadata["district"] = district_name
@@ -205,6 +239,7 @@ class BplaAlertIngestor(Ingestor):
                 metadata = dict(parsed.metadata)
                 metadata.setdefault("district", district.name)
                 metadata["scope"] = "district"
+                metadata.setdefault("source_time", source_time)
                 parsed.metadata = metadata
             parsed.region = region
             if not parsed.external_id:
