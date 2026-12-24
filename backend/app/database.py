@@ -492,15 +492,18 @@ def _fix_place_ref_coords() -> None:
             if zone and canonical_region(zone["region"]) == ref_region:
                 continue
             locality = locality_for_raion_ref(place_ref, ref_region)
-            if locality:
-                row.lat, row.lon = locality.lat, locality.lon
-                metadata["locality"] = locality.name
-            else:
-                centre = RU_REGION_CENTRES.get(ref_region)
-                if centre:
-                    row.lat, row.lon = centre
+            if not locality:
+                # Never stack an unresolved raion on the oblast centre or wipe
+                # its district shading; keep the report until it can be placed.
+                continue
+            row.lat, row.lon = locality.lat, locality.lon
+            metadata["locality"] = locality.name
             metadata.pop("district", None)
-            metadata["locations"] = []
+            metadata["locations"] = [{
+                "type": "district", "name": locality.name,
+                "district": locality.name, "region": ref_region,
+                "lat": locality.lat, "lon": locality.lon,
+            }]
             row.region = ref_region
             row.metadata_ = metadata
             changed += 1
