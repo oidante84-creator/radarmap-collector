@@ -925,6 +925,11 @@ class EventRepository:
 
         updated: list[Event] = []
         for row in active_rows:
+            meta = row.metadata_ or {}
+            if meta.get("informational") or meta.get("feed_only") or meta.get("map_layer") == "lbs":
+                # Feed-only publications and the front line are never "cancelled"
+                # by stale threat reconciliation.
+                continue
             if self._text_was_cancelled(
                 row.raw_text or "", row.region or "", row.country, now
             ):
