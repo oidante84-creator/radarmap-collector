@@ -116,6 +116,12 @@ class Event(RawEvent):
             return False
         if self.metadata.get("cancellation") or self.metadata.get("no_map"):
             return False
+        if self.metadata.get("informational"):
+            return False
+        # Machine dict/JSON reprs are never valid source messages.
+        text = (self.raw_text or "").lstrip()
+        if text.startswith("{") or "'changed':" in text or '"changed":' in text:
+            return False
         if self.expires_at is not None:
             now = now or datetime.now(timezone.utc)
             expires = self.expires_at
