@@ -128,7 +128,10 @@ class EventRepository:
         chain_type = str(event.metadata.get("chain_type") or "")
         now = datetime.now(timezone.utc)
 
-        if phase == "start" and self._text_was_cancelled(
+        is_feed_only = bool(
+            event.metadata.get("informational") or event.metadata.get("feed_only")
+        )
+        if phase == "start" and not is_feed_only and self._text_was_cancelled(
             event.raw_text or event.description or "",
             event.region or "",
             event.country.value,
