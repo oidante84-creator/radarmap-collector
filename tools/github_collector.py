@@ -32,6 +32,10 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import logging  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
 import httpx  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 from encrypt_publish import encrypt_bundle  # noqa: E402
