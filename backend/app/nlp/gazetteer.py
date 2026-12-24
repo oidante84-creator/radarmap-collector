@@ -272,6 +272,11 @@ def canonical_region(name: str) -> str:
     key = normalize_text(name.strip())
     if key in _NORMALIZED_ALIASES:
         return _NORMALIZED_ALIASES[key]
+    # Prefer the base name of composite labels ("Киевская область / Киев")
+    # so lowercase and Ukrainian spellings resolve to the same canonical key.
+    for canonical in RU_REGION_CENTRES:
+        if normalize_text(canonical.split(" / ")[0]) == key:
+            return canonical.split(" / ")[0]
     for canonical in RU_REGION_CENTRES:
         if normalize_text(canonical) == key:
             return canonical
@@ -656,13 +661,19 @@ _UA_STEMS = {
 
 def _district_stem(name: str) -> str:
     """Normalized district name without the 'район' / adjective ending."""
-    key = normalize_text(name).replace("р-н", " район")
-    key = re.sub(r"\s+(район|р-н)$", "", key).strip()
-    key = re.sub(r"(ский|ской|ская|ское|ськ)$", "", key).strip()
-    for source, target in _UA_STEMS.items():
-        if key.startswith(source):
-            key = target + key[len(source):]
-            break
+    # Keep Ukrainian і/ї/є: _latinize() maps і->i andcatalog raion names are
+    # Latin transliterations of Ukrainian (Фастівський -> фастів -> Fastiv).
+    key = name.lower().replace("ё", "е").replace("р-н", " район")
+    key = re.sub(r"\s+(район|р-н|повіт|уезд)$", "", key).strip()
+    # Ukrainian raion adjectives (Бучанський, Фастівський, Кременчуцький...)
+    # must be stripped just like Russian ones before transliteration lookup.
+    key = re.sub(
+        r"(івський|овський|цький|ський|ский|ской|цька|ська|ская|цьке|ське|ское|ськ)$",
+        "", key,
+    ).strip()
+    # Keep Ukrainian `і` intact: _latinize() maps it to `i`, which matches the
+    # Latin transliterations of Ukrainian raion centres in districts.json
+    # (Фастівський -> фастів -> Fastiv).
     return key
 
 
@@ -733,7 +744,8 @@ def find_districts(
     if not lowered or not by_stem:
         return []
 
-    explicit = [_district_stem(match.group(1)) for match in _DISTRICT_PHRASE_RE.finditer(lowered)]
+    # Use the original text so Ukrainian `і` survives into _latinize() as `i`.
+    explicit = [_district_stem(match.group(1)) for match in _DISTRICT_PHRASE_RE.finditer(text)]
     preferred = normalize_text(region) if region else ""
     if not preferred:
         located = find_region(text)
@@ -774,7 +786,7 @@ def find_districts(
                 name_stem = district.stem
                 if value == name_stem:
                     consider(district, 1000)
-                elif len(value) >= 5 and (value in name_stem or name_stem in value):
+                elif len(value) >= 4 and (value in name_stem or name_stem in value):
                     consider(district, 600 + min(len(value), len(name_stem)))
                 elif SequenceMatcher(None, value, name_stem).ratio() >= 0.82:
                     consider(district, 400)
@@ -943,6 +955,11 @@ def locality_for_raion_ref(place_ref: str, region: str) -> City | None:
         city = find_city_in_text(candidate, "UA", region)
         if city:
             return city
+    # Raions whose name differs from their administrative centre (Бучанський
+    # -> Буча, Лозівський -> Лозова, ...) or that are absent from cities15000.
+    centre = _UA_RAION_CENTRES.get((canonical_region(region), slug))
+    if centre:
+        return City(name=centre[2], country="UA", lat=centre[0], lon=centre[1], population=0)
     return None
 
 
@@ -1147,6 +1164,37 @@ def region_from_slug(slug: str) -> str:
     return _region_slug_index().get(slug.lower().strip(), "")
 
 
+# Ukrainian raion administrative centres absent from the Latin ADM2 index or
+# named differently from their centre (Бучанський -> Буча, Лозівський -> Лозова).
+# Keyed by (canonical oblast, raion slug from feed place_ref).
+_UA_RAION_CENTRES: dict[tuple[str, str], tuple[float, float, str]] = {
+    ("Харьковская область", "лозівський"): (49.400, 36.517, "Лозівський район"),
+    ("Харьковская область", "купянський"): (49.707, 37.609, "Куп'янський район"),
+    ("Сумская область", "шосткинський"): (51.869, 33.475, "Шосткинський район"),
+    ("Сумская область", "роменський"): (50.750, 33.479, "Роменський район"),
+    ("Сумская область", "сумський"): (50.907, 34.798, "Сумський район"),
+    ("Киевская область", "білоцерківський"): (49.809, 30.112, "Білоцерківський район"),
+    ("Киевская область", "бучанський"): (50.547, 30.209, "Бучанський район"),
+    ("Одесская область", "одеський"): (46.482, 30.723, "Одеський район"),
+    ("Одесская область", "білгороддністровський"): (45.544, 28.608, "Білгород-Дністровський район"),
+    ("Одесская область", "ізмаїльський"): (45.349, 28.767, "Ізмаїльський район"),
+    ("Днепропетровская область", "криворізький"): (47.908, 33.393, "Криворізький район"),
+    ("Днепропетровская область", "камянський"): (48.528, 34.526, "Кам'янський район"),
+    ("Черниговская область", "корюківський"): (51.412, 32.708, "Корюківський район"),
+    ("Черкасская область", "золотоніський"): (49.690, 32.049, "Золотоніський район"),
+    ("Полтавская область", "лубенський"): (50.014, 32.999, "Лубенський район"),
+    ("Запорожская область", "запорізький"): (47.838, 35.140, "Запорізький район"),
+    ("Донецкая Народная Республика", "донецький"): (48.015, 37.803, "Донецький район"),
+    ("Донецкая Народная Республика", "горлівський"): (48.289, 38.031, "Горлівський район"),
+    ("Черновицкая область", "дністровський"): (48.459, 27.371, "Дністровський район"),
+    ("Хмельницкая область", "камянецьподільський"): (48.676, 26.584, "Кам'янець-Подільський район"),
+    ("Ровенская область", "сарненський"): (51.321, 26.099, "Сарненський район"),
+    ("Ровенская область", "дубенський"): (50.526, 25.738, "Дубенський район"),
+    ("Ровенская область", "вараський"): (51.338, 25.828, "Вараський район"),
+    ("Волынская область", "луцький"): (50.747, 25.325, "Луцький район"),
+    ("Волынская область", "камінькаширський"): (51.618, 25.308, "Камінь-Каширський район"),
+}
+
 # District centres absent from the geoBoundaries ADM2 index (name mismatches).
 _DISTRICT_FALLBACK: dict[str, tuple[float, float, str]] = {
     "вачский район": (55.8056, 42.5944, "Нижегородская область"),
@@ -1186,9 +1234,17 @@ def geocode_point(
     if district:
         return district.lat, district.lon
     fallback = _DISTRICT_FALLBACK.get(key)
-    if fallback and (not region or normalize_text(canonical_region(fallback[2]))
-                     == normalize_text(canonical_region(region))):
+    if fallback and (not region or canonical_region(fallback[2]) == canonical_region(region)):
         return fallback[0], fallback[1]
+    if region:
+        ua_centre = _UA_RAION_CENTRES.get((canonical_region(region), key))
+        if ua_centre:
+            return ua_centre[0], ua_centre[1]
+        for (canon, slug), point in _UA_RAION_CENTRES.items():
+            if canon == canonical_region(region) and key and (
+                key.startswith(_district_stem(slug)) or slug.startswith(key)
+            ):
+                return point[0], point[1]
     return None
 
 
