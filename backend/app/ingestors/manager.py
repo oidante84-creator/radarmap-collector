@@ -284,7 +284,7 @@ class IngestorManager:
                 events = EventRepository(db).list(
                     EventFilters(
                         since=now - timedelta(hours=24),
-                        limit=5000,
+                        limit=5000, include_feed=True,
                     )
                 )
             await event_bus.publish_snapshot(
