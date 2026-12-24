@@ -427,7 +427,13 @@ class EventRepository:
                 overridden_starters.add(source)
         effective_active = [s for s in active_sources if s not in overridden_starters]
 
-        if not effective_active:
+        if ttl <= 0:
+            # Permanent map layers (ЛБС / front line) never fade by TTL: they
+            # are refreshed from the source geometry, not from message age.
+            status = EventStatus.ACTIVE
+            expires_at = None
+            opacity = 1.0
+        elif not effective_active:
             status = EventStatus.CANCELLED
         else:
             last_active = _aware(max(
