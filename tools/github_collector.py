@@ -72,6 +72,8 @@ def load_previous(data_dir: Path) -> int:
             # never persist them into the events table or they duplicate.
             if event.id.startswith("state-") or (event.metadata or {}).get("map_state"):
                 continue
+            if not event.is_relevant():
+                continue
             events.append(event)
         _write_events(events)
         return len(events)
@@ -113,8 +115,7 @@ def read_state() -> tuple[list, list]:
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
         events = EventRepository(db).list(
-            EventFilters(since=now - timedelta(hours=24), limit=5000,
-                         include_inactive=True)
+            EventFilters(since=now - timedelta(hours=24), limit=5000)
         )
         messages = list(db.scalars(
             select(EventMessageRow).where(
