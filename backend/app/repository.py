@@ -204,6 +204,15 @@ class EventRepository:
             break
 
         created = match is None
+        if match is not None and (
+            event.metadata.get("informational") or event.metadata.get("feed_only")
+        ):
+            # An informational publication merged into an existing chain must
+            # keep that chain feed-only (never a threat marker, never faded by
+            # alert TTLs).
+            meta = dict(match.metadata_ or {})
+            meta.update({"informational": True, "no_map": True, "feed_only": True})
+            match.metadata_ = meta
         if match is None:
             match = EventRow(
                 id=event.id,
