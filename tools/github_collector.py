@@ -115,7 +115,7 @@ def read_state() -> tuple[list, list]:
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
         events = EventRepository(db).list(
-            EventFilters(since=now - timedelta(hours=24), limit=5000)
+            EventFilters(since=now - timedelta(hours=24), limit=5000, include_feed=True)
         )
         messages = list(db.scalars(
             select(EventMessageRow).where(
