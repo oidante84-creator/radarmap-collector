@@ -165,6 +165,11 @@ class IngestorManager:
                     elif raw.metadata.get("cancel_all"):
                         raw.lat, raw.lon = 0.0, 0.0
                 text = raw.raw_text or raw.description or ""
+                if text.lstrip().startswith("{") or "'changed':" in text or '"changed":' in text:
+                    # Machine/JSON dict reprs are not source messages: never
+                    # draw them or teach the template cache/LLM on them.
+                    raw.metadata["informational"] = True
+                    raw.metadata["no_map"] = True
                 if not raw.metadata.get("informational") and is_past_report(text):
                     raw.metadata["informational"] = True
                     raw.metadata["no_map"] = True
