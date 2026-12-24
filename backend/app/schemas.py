@@ -103,6 +103,28 @@ class Event(RawEvent):
             raise ValueError("event must have either coordinates or geometry")
         return self
 
+    def is_relevant(self, now: datetime | None = None) -> bool:
+        """True while this event is still current (not cancelled or expired).
+
+        Used by every platform's live cache/snapshot so archived and faded
+        reports stay in history instead of accumulating on the map and in the
+        feed.
+        """
+        if self.status != EventStatus.ACTIVE:
+            return False
+        if self.opacity <= 0:
+            return False
+        if self.metadata.get("cancellation") or self.metadata.get("no_map"):
+            return False
+        if self.expires_at is not None:
+            now = now or datetime.now(timezone.utc)
+            expires = self.expires_at
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            if expires <= now:
+                return False
+        return True
+
     @property
     def threat_category(self) -> str:
         """Normalized threat category used for aggregation across sources."""
@@ -182,7 +204,8 @@ class EventFilters(BaseModel):
     region: str | None = None
     since: datetime | None = None
     limit: int = Field(default=500, ge=1, le=5000)
-    # Keep faded/cancelled reports in the feed after their map marks expire.
+    # Live cache/API/WebSocket return only still-relevant events; history is
+    # served separately via /api/history.
     include_inactive: bool = False
 
 
