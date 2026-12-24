@@ -63,8 +63,21 @@ def msk_iso(value: datetime) -> str:
 
 
 def threat_type(event: Event) -> str:
-    if event.metadata.get("cancellation"):
+    if event.metadata.get("cancellation") or event.metadata.get("informational"):
         return "all_clear"
+    # Designations follow the event's own semantics, not its country or source.
+    chain = event.chain_type or ""
+    state_threat = str(event.metadata.get("threat") or "") if event.metadata.get("map_state") else ""
+    if chain == "rocket_danger" or state_threat == "rocket":
+        return "missile"
+    if chain == "uab_danger" or state_threat == "cab":
+        return "cab"
+    if chain in {"uav_area_alert", "uav_district_danger", "danger_icon"} or state_threat == "uav":
+        return "uav"
+    if chain in {"attention_area", "attention_icon"} or state_threat == "attention":
+        return "attention"
+    if state_threat == "air_defense":
+        return "air_defense"
     if event.subtype in THREAT_BY_SUBTYPE:
         return THREAT_BY_SUBTYPE[event.subtype]
     return THREAT_BY_TYPE.get(event.event_type, "other")
