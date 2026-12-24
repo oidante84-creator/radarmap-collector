@@ -58,14 +58,16 @@ async def fetch_url(url: str, *, headers: dict[str, str] | None = None, timeout:
             _vpn_used[url] = False
             return response
         if response.status_code == 503:
-            # Upstream rate-limiting is often a single transient response.
-            await asyncio.sleep(1)
-            retry = await _request(url, request_headers, timeout, None)
-            if retry.status_code == 200:
-                _last_success[url] = datetime.now(timezone.utc)
-                _vpn_used[url] = False
-                return retry
-            response = retry
+            # Upstream rate-limiting (e.g. radar-map.ru nginx) often returns a
+            # short burst of 503s; retry with backoff before giving up.
+            for delay in (1.0, 2.5, 4.0):
+                await asyncio.sleep(delay)
+                retry = await _request(url, request_headers, timeout, None)
+                if retry.status_code == 200:
+                    _last_success[url] = datetime.now(timezone.utc)
+                    _vpn_used[url] = False
+                    return retry
+                response = retry
     except Exception:
         pass
 
