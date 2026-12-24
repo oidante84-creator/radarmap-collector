@@ -38,7 +38,7 @@ async def ws_events(websocket: WebSocket) -> None:
             recent = EventRepository(db).list(
                 EventFilters(
                     since=datetime.now(timezone.utc) - timedelta(hours=24),
-                    limit=5000,
+                    limit=5000, include_feed=True,
                 )
             )
         await websocket.send_json(make_snapshot(
