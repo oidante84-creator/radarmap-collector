@@ -11,6 +11,9 @@ from .nlp.gazetteer import (
     canonical_region,
     country_for_region,
     find_regions_in_text,
+    geocode_point,
+    locality_for_raion_ref,
+    region_centre,
     reverse_geocode,
 )
 from .schemas import Country, Event, EventStatus, EventType, RawEvent
@@ -110,6 +113,50 @@ def normalize(raw: RawEvent) -> Event:
             # Keep the source country label (UA/RU) even for disputed regions.
             if zone["district"]:
                 metadata.setdefault("district", zone["district"])
+
+    # Universal local-binding guardian for every source and every country:
+    # a report naming a district, locality, raion reference or direction target
+    # must be bound to that place's coordinates and polygon, never stacked on
+    # the oblast centre.
+    if lat is not None and lon is not None and not metadata.get("no_map"):
+        centre = region_centre(region)
+        at_centre = centre is not None and (
+            abs(lat - centre[0]) < 0.02 and abs(lon - centre[1]) < 0.02
+        )
+        named = (
+            str(metadata.get("direction_target") or "")
+            or str(metadata.get("district") or "")
+            or str(metadata.get("locality") or "")
+        )
+        place_ref = str(metadata.get("place_ref") or "")
+        if named or place_ref.startswith("raion:"):
+            point = None
+            label = named
+            if place_ref.startswith("raion:"):
+                city = locality_for_raion_ref(place_ref, canonical_region(region))
+                if city:
+                    point = (city.lat, city.lon)
+                    label = label or city.name
+            if point is None and named:
+                point = geocode_point(named, region, country.value)
+            if point is not None:
+                zone = reverse_geocode(point[0], point[1])
+                inside = not zone or canonical_region(zone["region"]) == canonical_region(region)
+                if inside:
+                    move = at_centre and (
+                        not source_has_coords(raw.source)
+                        or bool(metadata.get("direction_target"))
+                        or place_ref.startswith("raion:")
+                    )
+                    if move and (abs(point[0] - lat) > 0.02 or abs(point[1] - lon) > 0.02):
+                        lat, lon = point
+                    if not metadata.get("locations") and label:
+                        metadata["locations"] = [{
+                            "type": "district", "name": label,
+                            "district": label, "region": region,
+                            "lat": point[0], "lon": point[1],
+                        }]
+
     title = f"{base_title} — {region}" if region else base_title
 
     # Lifetime depends on the icon kind, not on the source country.
