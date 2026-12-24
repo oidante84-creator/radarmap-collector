@@ -96,6 +96,18 @@ def _row_to_event(row: EventRow) -> Event:
     )
 
 
+STATE_LABELS = {
+    "rocket": "Ракетная опасность",
+    "cab": "УАБ",
+    "uav": "Опасность по БПЛА",
+    "bpla": "Фиксация БПЛА",
+    "attention": "Внимание по БПЛА",
+    "balloon": "МВШ",
+    "air_defense": "Работа ПВО",
+    "artillery": "Артобстрел",
+}
+
+
 class EventRepository:
     def __init__(self, db: Session):
         self.db = db
@@ -427,7 +439,13 @@ class EventRepository:
                 overridden_starters.add(source)
         effective_active = [s for s in active_sources if s not in overridden_starters]
 
-        if ttl <= 0:
+        if metadata_before.get("feed_only") or metadata_before.get("informational"):
+            # Informational source messages live in the feed only; they never
+            # draw on the map and must not be faded by alert TTLs.
+            status = EventStatus.ACTIVE
+            expires_at = None
+            opacity = 1.0
+        elif ttl <= 0:
             # Permanent map layers (ЛБС / front line) never fade by TTL: they
             # are refreshed from the source geometry, not from message age.
             status = EventStatus.ACTIVE
@@ -633,7 +651,12 @@ class EventRepository:
                 opacity = round(min(1.0, max(0.0, base * decay)), 3)
             else:
                 opacity = round(min(1.0, max(0.0, base)), 3)
+            # District-scope UAV layers (e.g. individual neptun tracks) are
+            # UAV fixations, not oblast-wide air-raid danger; identical rule
+            # for every country and source.
+            local_uav = threat == "uav" and (row.scope == "district" or bool(district))
             event_type = (
+                EventType.UAV_SIGHTING if local_uav else
                 EventType.MISSILE_THREAT if threat == "rocket" else
                 EventType.STRIKE if threat in {"cab", "artillery"} else
                 EventType.AIR_RAID_ALERT if threat in {"uav", "attention"} else
@@ -646,6 +669,9 @@ class EventRepository:
                 EventSubtype.CRUISE_MISSILE if threat == "rocket" else
                 EventSubtype.BALLOON if threat == "balloon" else EventSubtype.UNKNOWN
             )
+            label = STATE_LABELS.get("bpla" if local_uav else threat, threat.replace("_", " ").title())
+            place = f"{region}" + (f", {district}" if district else "")
+            human_text = row.label or f"{label} · {place}"
             events.append(Event(
                 # Threat is part of the identity: a uav -> rocket upgrade is a
                 # new marker on the map and must blink as such.
@@ -659,8 +685,8 @@ class EventRepository:
                 event_type=event_type,
                 subtype=subtype,
                 country=Country(country),
-                title=f"{row.label or threat} — {region}",
-                description=row.label or f"{threat} · {region}",
+                title=f"{label} — {region}",
+                description=human_text,
                 source=",".join(sources),
                 confidence=min(1.0, 0.6 + 0.1 * len(sources)),
                 timestamp=_aware(row.stamp),
@@ -668,11 +694,12 @@ class EventRepository:
                 # timestamps stable instead of using datetime.now() defaults.
                 created_at=_aware(row.stamp),
                 updated_at=_aware(row.stamp),
-                raw_text=row.label or f"{threat} · {region}",
+                raw_text=human_text,
                 metadata={
                     "sources": sources,
                     "map_state": True,
-                    "threat": threat,
+                    "threat": "bpla" if local_uav else threat,
+                    "state_scope": row.scope,
                     "district": district,
                     "history": [],
                 },
@@ -697,14 +724,21 @@ class EventRepository:
             q = select(EventRow).where(EventRow.status == filters.status.value)
         if not filters.include_inactive:
             # Only still-relevant events enter the live cache/API/WebSocket:
-            # never faded, zero-opacity or past their fade TTL.
-            q = q.where(or_(
-                EventRow.expires_at.is_(None),
-                EventRow.expires_at > datetime.now(timezone.utc),
-            ))
-            q = q.where(EventRow.opacity > 0)
+            # never faded, zero-opacity or past their fade TTL. Informational
+            # feed-only messages are checked in Python via is_relevant().
+            if filters.include_feed:
+                q = q.where(EventRow.status.in_([
+                    EventStatus.ACTIVE.value, EventStatus.FADED.value,
+                ]))
+            else:
+                q = q.where(or_(
+                    EventRow.expires_at.is_(None),
+                    EventRow.expires_at > datetime.now(timezone.utc),
+                ))
+                q = q.where(EventRow.opacity > 0)
         if filters.status == EventStatus.ACTIVE:
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=settings.max_active_age_hours)
+            hours = 24 if filters.include_feed else settings.max_active_age_hours
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
             q = q.where(EventRow.timestamp >= cutoff)
         if filters.event_type:
             q = q.where(EventRow.event_type == filters.event_type.value)
@@ -739,7 +773,9 @@ class EventRepository:
         seen = {event.id for event in result}
         for row in self.db.scalars(q).all():
             event = _row_to_event(row)
-            if not filters.include_inactive and not event.is_relevant(now):
+            if not filters.include_inactive and not event.is_relevant(
+                now, include_feed=filters.include_feed
+            ):
                 continue
             # In cloud mode the snapshot already carries state markers; prefer
             # live synthesized state rows when both exist, never draw twice.
