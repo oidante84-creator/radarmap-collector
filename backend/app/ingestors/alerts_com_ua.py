@@ -16,6 +16,9 @@ from .http import fetch_changed
 
 logger = logging.getLogger(__name__)
 STATES_URL = "https://alerts.com.ua/api/states"
+# A source alert whose `changed` timestamp is older than 6 hours is stale
+# state, not a new publication; never substitute datetime.now() for it.
+MAX_ALERT_AGE = timedelta(hours=6)
 
 OBLAST_CENTRES: dict[str, tuple[float, float]] = {
     "vinnytsia oblast": (49.23, 28.48),
@@ -81,7 +84,10 @@ class AlertsComUaIngestor(Ingestor):
             return []
 
         events: list[RawEvent] = []
+        now = datetime.now(timezone.utc)
         for state in data.get("states", []):
+            if not state.get("alert"):
+                continue
             region_en = canonical_region((state.get("name_en") or state.get("name") or "").strip())
             key = region_en.lower()
             centre = OBLAST_CENTRES.get(key)
@@ -93,37 +99,38 @@ class AlertsComUaIngestor(Ingestor):
             centre = centre or RU_REGION_CENTRES.get(region_en)
             if not centre:
                 continue
+            # `changed` is the source's original publication/change time. It can
+            # be weeks old even while `alert` stays true: never replace it with
+            # wall-clock time, skip stale state instead of forging fresh alerts.
             stamp = parse_time(state.get("changed"))
-            now = datetime.now(timezone.utc)
-            if state.get("alert") and (stamp is None or now - stamp > timedelta(hours=6)):
-                # The source keeps publishing alert=true; its `changed` field
-                # can be weeks old. Keep the mark alive, preserving the
-                # original time in metadata for source fidelity.
-                stamp = now
-            if state.get("alert") and stamp:
-                events.append(
-                    RawEvent(
-                        event_type=EventType.AIR_RAID_ALERT,
-                        subtype=EventSubtype.UNKNOWN,
-                        country=Country.UA,
-                        external_id=f"acu-alert-{state.get('id')}",
-                        region=region_en,
-                        lat=centre[0],
-                        lon=centre[1],
-                        description=f"Воздушная тревога: {region_en}",
-                        source=self.source,
-                        source_url=self.source_site,
-                        confidence=0.9,
-                        timestamp=stamp,
-                        raw_text=str(state),
-                        metadata={"source_changed": str(state.get("changed") or "")},
-                    )
+            if stamp is None or now - stamp > MAX_ALERT_AGE:
+                continue
+            label = str(state.get("name") or state.get("name_en") or region_en).strip()
+            text = f"Воздушная тревога: {label}"
+            events.append(
+                RawEvent(
+                    event_type=EventType.AIR_RAID_ALERT,
+                    subtype=EventSubtype.UNKNOWN,
+                    country=Country.UA,
+                    external_id=f"acu-alert-{state.get('id')}",
+                    region=region_en,
+                    lat=centre[0],
+                    lon=centre[1],
+                    description=text,
+                    source=self.source,
+                    source_url=self.source_site,
+                    confidence=0.9,
+                    timestamp=stamp,
+                    raw_text=text,
+                    metadata={"source_changed": str(state.get("changed") or "")},
                 )
+            )
         logger.info("alerts.com.ua: %d active alerts", len(events))
         return events
 
     async def fetch_state(self) -> list[StateMarker]:
         result: list[StateMarker] = []
+        now = datetime.now(timezone.utc)
         for state in self._last_state_data.get("states", []):
             if not state.get("alert"):
                 continue
@@ -131,10 +138,8 @@ class AlertsComUaIngestor(Ingestor):
             if not region:
                 continue
             stamp = parse_time(state.get("changed"))
-            if stamp is None:
+            if stamp is None or now - stamp > MAX_ALERT_AGE:
                 continue
-            if datetime.now(timezone.utc) - stamp > timedelta(hours=6):
-                stamp = datetime.now(timezone.utc)
             result.append(StateMarker(
                 source=self.name, geo_key=f"UA|{region}|", threat="uav",
                 scope="oblast", region=region, stamp=stamp,
