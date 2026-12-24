@@ -56,6 +56,7 @@ def list_events(
         region=region,
         since=parsed_since,
         limit=limit,
+        include_feed=True,
     )
     events = EventRepository(db).list(filters)
     return [serialize(event) for event in events]
@@ -134,7 +135,7 @@ async def stream(request: Request) -> StreamingResponse:
             with SessionLocal() as db:
                 since = datetime.now(timezone.utc) - timedelta(hours=24)
                 recent = EventRepository(db).list(
-                    EventFilters(since=since, limit=5000)
+                    EventFilters(since=since, limit=5000, include_feed=True)
                 )
             snapshot = make_snapshot(
                 recent, processing=processing_state.to_dict()["processing"], compact=True
