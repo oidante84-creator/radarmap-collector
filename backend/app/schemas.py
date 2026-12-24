@@ -172,10 +172,16 @@ class Event(RawEvent):
     @property
     def dedup_key(self) -> tuple:
         """Category + geozone (+ track id) — the aggregation key from the brief."""
-        if (self.metadata or {}).get("map_layer") == "lbs":
+        meta = self.metadata or {}
+        if meta.get("map_layer") == "lbs":
             # Each front-line segment is its own geometry, not a repeated
             # report about one event — never merge them by the generic key.
             return ("lbs", self.country.value, self.external_id)
+        if meta.get("informational") or meta.get("feed_only"):
+            # Every informational/feed-only publication is a distinct source
+            # message and must keep its exact original text and timestamp in
+            # the feed instead of being merged into a threat chain.
+            return ("info", self.country.value, self.external_id or self.id)
         return (
             self.threat_category,
             self.country.value,
