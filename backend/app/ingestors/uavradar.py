@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from ..nlp.extractor import extract_event
 from ..nlp.gazetteer import (
+    District,
     canonical_region,
     region_centre,
     find_district,
@@ -70,6 +71,13 @@ def _ukrainian_district(text: str, place_ref: str, region: str = ""):
     district = find_district(candidate, region or None, prefer_country="UA")
     if district and region and canonical_region(district.region) != canonical_region(region):
         return None
+    if district is None and place_ref.startswith("raion:") and region:
+        city = locality_for_raion_ref(place_ref, canonical_region(region))
+        if city:
+            return District(
+                name=city.name, region=canonical_region(region),
+                lat=city.lat, lon=city.lon, stem=city.name.lower(),
+            )
     return district
 
 
