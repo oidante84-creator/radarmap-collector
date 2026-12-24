@@ -685,6 +685,14 @@ class EventRepository:
             )
         else:
             q = select(EventRow).where(EventRow.status == filters.status.value)
+        if not filters.include_inactive:
+            # Only still-relevant events enter the live cache/API/WebSocket:
+            # never faded, zero-opacity or past their fade TTL.
+            q = q.where(or_(
+                EventRow.expires_at.is_(None),
+                EventRow.expires_at > datetime.now(timezone.utc),
+            ))
+            q = q.where(EventRow.opacity > 0)
         if filters.status == EventStatus.ACTIVE:
             cutoff = datetime.now(timezone.utc) - timedelta(hours=settings.max_active_age_hours)
             q = q.where(EventRow.timestamp >= cutoff)
@@ -700,7 +708,12 @@ class EventRepository:
             q = q.where(EventRow.timestamp >= filters.since)
         q = q.order_by(EventRow.timestamp.desc()).limit(filters.limit)
 
-        state_events = self._state_events() if filters.status == EventStatus.ACTIVE else []
+        now = datetime.now(timezone.utc)
+        state_events = (
+            [event for event in self._state_events() if event.is_relevant(now)]
+            if filters.status == EventStatus.ACTIVE and not filters.include_inactive
+            else []
+        )
 
         # State events (aggregated zone markers) and raw source messages are
         # both kept visible. Previously `no_map=True` was set on a raw report
@@ -716,6 +729,8 @@ class EventRepository:
         seen = {event.id for event in result}
         for row in self.db.scalars(q).all():
             event = _row_to_event(row)
+            if not filters.include_inactive and not event.is_relevant(now):
+                continue
             # In cloud mode the snapshot already carries state markers; prefer
             # live synthesized state rows when both exist, never draw twice.
             if event.id in seen:
