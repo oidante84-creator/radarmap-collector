@@ -279,7 +279,7 @@ class IngestorManager:
                 events = EventRepository(db).list(
                     EventFilters(
                         since=now - timedelta(hours=24),
-                        limit=5000, include_inactive=True,
+                        limit=5000,
                     )
                 )
             await event_bus.publish_snapshot(
