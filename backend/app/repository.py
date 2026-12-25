@@ -733,7 +733,11 @@ class EventRepository:
                 ])
             )
         else:
-            q = select(EventRow).where(EventRow.status == filters.status.value)
+            statuses = (
+                [EventStatus.ACTIVE.value, EventStatus.FADED.value]
+                if filters.include_feed else [filters.status.value]
+            )
+            q = select(EventRow).where(EventRow.status.in_(statuses))
         if not filters.include_inactive:
             # Only still-relevant events enter the live cache/API/WebSocket:
             # never faded, zero-opacity or past their fade TTL. Informational
