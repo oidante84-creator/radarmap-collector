@@ -6,6 +6,7 @@ import math
 from datetime import datetime, timedelta, timezone
 
 from .lifetime import ttl_minutes
+from .nlp.routes import ROUTE_COLOR, is_route_alert, route_geometry
 from .nlp.gazetteer import (
     RU_REGION_CENTRES,
     canonical_region,
@@ -195,6 +196,27 @@ def normalize(raw: RawEvent) -> Event:
             if enriched:
                 metadata["locations"] = enriched
 
+    route_event_type = raw.event_type
+    if is_route_alert(raw.raw_text or "", metadata) and not metadata.get("no_map"):
+        line = route_geometry(raw.raw_text or "", region)
+        if line:
+            metadata["route_line"] = {
+                "name": line["name"], "coords": line["coords"], "color": ROUTE_COLOR,
+            }
+            if route_event_type == EventType.OTHER and not metadata.get("chain_type"):
+                route_event_type = EventType.AIR_RAID_ALERT
+                metadata["chain_type"] = "uav_area_alert"
+            # Place the danger/alert icon on the route segment inside the
+            # declared region (midpoint when the corridor spans several areas).
+            zone = canonical_region(region) if region else ""
+            inside = [
+                point for point in line["coords"]
+                if (z := reverse_geocode(point[0], point[1]))
+                and (not zone or canonical_region(z["region"]) == zone)
+            ] or line["coords"]
+            mid = inside[len(inside) // 2]
+            lat, lon = float(mid[0]), float(mid[1])
+
     title = f"{base_title} — {region}" if region else base_title
 
     # Lifetime depends on the icon kind, not on the source country.
@@ -212,10 +234,12 @@ def normalize(raw: RawEvent) -> Event:
     if not raw.metadata.get("cancellation") and ttl > 0:
         expires_at = timestamp + timedelta(minutes=ttl)
 
+    payload = raw.model_dump(exclude={
+        "timestamp", "lat", "lon", "geometry", "region", "country", "scope", "metadata",
+    })
+    payload["event_type"] = route_event_type
     return Event(
-        **raw.model_dump(exclude={
-            "timestamp", "lat", "lon", "geometry", "region", "country", "scope", "metadata",
-        }),
+        **payload,
         metadata=metadata,
         timestamp=timestamp,
         scope=scope,
