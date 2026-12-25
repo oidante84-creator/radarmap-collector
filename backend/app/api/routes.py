@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import signal
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -99,6 +102,28 @@ def status():
 def sources(request: Request):
     manager = getattr(request.app.state, "manager", None)
     return manager.sources_info() if manager else []
+
+
+@router.post("/shutdown")
+async def shutdown(request: Request):
+    """Stop all local app processes. GitHub Actions collector stays untouched."""
+    host = request.client.host if request.client else ""
+    if host not in {"127.0.0.1", "::1", "localhost"}:
+        raise HTTPException(status_code=403, detail="local only")
+    try:
+        from ..vpnctl import stop as stop_vpn
+        stop_vpn()
+    except Exception:
+        pass
+    flag = os.environ.get("RADAR_STOP_FILE")
+    if flag:
+        try:
+            Path(flag).write_text("1", encoding="utf-8")
+        except OSError:
+            pass
+    # Return the HTTP response before terminating the local server.
+    asyncio.get_running_loop().call_later(0.3, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    return {"ok": True, "github_continues": True}
 
 
 @router.get("/config")
