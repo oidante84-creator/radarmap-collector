@@ -43,6 +43,9 @@ _HIGH = [re.compile(p, re.IGNORECASE | re.UNICODE) for p in (
     r"\bneutrali[sz]ed\b",
     r"\bintercepted\s+\d{2,}\b",
     r"\b(?:overnight|last\s+night)\b",
+    r"\bпісля\s+(?:\w+\s+){0,3}обстріл",
+    r"\bвнаслідок\s+(?:\w+\s+){0,3}обстріл",
+    r"\bпісля\s+(?:\w+\s+){0,3}удар\w*",
 )]
 
 _LOW = [re.compile(p, re.IGNORECASE | re.UNICODE) for p in (
