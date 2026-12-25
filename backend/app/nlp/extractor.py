@@ -67,6 +67,12 @@ STOP_PHRASES = (
     "оборонительная операция", "это сражение", "честь и хвала",
     "длился более", "интенсивность была", "предыдущем налёте",
     "два майора", "заслуженная радость",
+    # Utility/infrastructure and retrospective news are feed content, not
+    # active strikes even when they mention past shelling.
+    "висока аварійність", "аварійність на всіх ланках", "комунальн",
+    "знеструмлен", "електромереж", "енергетик", "графіки знеструмлень",
+    "замерзли", "після російських обстрілів", "після обстрілів",
+    "внаслідок обстріл", "залишивши людей", "джерело —",
     # Channel-advertising posts ask readers to subscribe to many channels.
     "подпишитесь", "подписывайтесь", "канал своего региона",
     "выберете канал", "другой город",
@@ -160,6 +166,16 @@ SERVICE_NOTICE_PHRASES = tuple(_normalize_phrase(word) for word in SERVICE_NOTIC
 MONEY_MARKS = tuple(_normalize_phrase(word) for word in MONEY_MARKS)
 
 
+_LIVE_ALERT_RE = re.compile(
+    r"опасность по|тревога по|ракетная опасность|воздушная тревога|"
+    r"небезпека по|повітряна тривога|загроза|оголошено|бпла\s+курсом|"
+    r"бпла\s+(?:летит|летить|движется|рухається|замечен|наближається)|"
+    r"ракет\w*\s+(?:летит|летить|курсом)|фиксац\w*\s+бпла|"
+    r" air raid|inbound|курсом на|в направлении|в напрямку",
+    re.IGNORECASE,
+)
+
+
 def informational_flags(text: str) -> tuple[bool, bool]:
     """Return (feed_only, clear_region) for informational source messages."""
     lower = normalize_text(text)
@@ -167,6 +183,11 @@ def informational_flags(text: str) -> tuple[bool, bool]:
     if any(phrase in lower for phrase in NO_MAP_PARTIAL):
         info_clear = False
     info_only = any(phrase in lower for phrase in STOP_PHRASES)
+    # Long multi-sentence news/articles without an explicit live-alert phrase
+    # are informational, never a threat icon or territory shading.
+    if (len(text or "") >= 220 and not _LIVE_ALERT_RE.search(text or "")
+            and ((text or "").count(".") >= 2 or "«" in text or '"' in text)):
+        info_only = True
     # Announcements/advertising with several links are not threat reports.
     if len(re.findall(r"https?://", text, re.IGNORECASE)) >= 3:
         info_only = True
