@@ -336,20 +336,37 @@ def resolve_direction_target(text: str, source_region: str = "") -> dict | None:
         return (region in UA_REGIONS or region in RU_DISPUTED_REGIONS
                 or region == "Киевская область / Киев")
 
-    # Curated localities (OSM) and district centres in the declared region
-    # take precedence, then GeoNames settlement index, then global city index.
+    # Priority: curated OSM locality -> exact GeoNames settlement -> district
+    # centroid -> declensed settlement -> global city index -> oblast centre.
+    for locality in LOCALITIES:
+        if (any(normalize_text(alias) == normalize_text(target) for alias in locality.aliases)
+                and (not src or canonical_region(locality.region) == src)):
+            return {"lat": locality.lat, "lon": locality.lon,
+                    "region": locality.region or src,
+                    "name": locality.name, "approximate": False}
+
+    settlement = find_settlement(target, src or None, "UA" if ua_src else None, exact_only=True)
+    if settlement is None:
+        settlement = find_settlement(target, src or None, "UA" if ua_src else None)
+    if settlement is not None:
+        # An exact village match beats a same-named district centroid.
+        places = find_locations(target)
+        exact_district = [
+            place for place in places
+            if canonical_region(place.get("region") or "") == src
+            and normalize_text(target) in normalize_text(place.get("name") or "")
+        ]
+        if not exact_district or len(normalize_text(settlement.name)) >= len(normalize_text(target)):
+            return {"lat": settlement.lat, "lon": settlement.lon,
+                    "region": settlement.region or src,
+                    "name": settlement.name, "approximate": False}
+
     places = find_locations(target)
     for place in places:
         region = canonical_region(place.get("region") or "")
         if src and region == src:
             return {"lat": place["lat"], "lon": place["lon"], "region": region,
                     "name": place.get("name") or target, "approximate": False}
-
-    settlement = find_settlement(target, src or None, "UA" if ua_src else None)
-    if settlement is not None:
-        return {"lat": settlement.lat, "lon": settlement.lon,
-                "region": settlement.region or src,
-                "name": settlement.name, "approximate": False}
 
     city = find_city_in_text(target, "UA")
     if city is not None and ua_src:
@@ -1119,9 +1136,10 @@ def _settlement_index() -> tuple[dict[str, tuple], dict[str, tuple]]:
         for key in names:
             bucket = by_name.setdefault(key, [])
             bucket.append(entry)
-            stem_bucket = by_stem.setdefault(key[:6], [])
-            if entry not in stem_bucket:
-                stem_bucket.append(entry)
+            for stem_key in (key[:6], key[:5]):
+                stem_bucket = by_stem.setdefault(stem_key, [])
+                if entry not in stem_bucket:
+                    stem_bucket.append(entry)
     # Larger settlements first within each bucket.
     for bucket in list(by_name.values()) + list(by_stem.values()):
         bucket.sort(key=lambda item: (-int(item.get("p") or 0), item["n"][0]))
@@ -1140,19 +1158,26 @@ def _settlement_matches(name: str) -> list[dict]:
         return list(exact)
     if len(key) < 5:
         return []
-    candidates = by_stem.get(key[:6], ())
+    candidates = list({id(entry): entry for stem in (key[:6], key[:5])
+                       for entry in by_stem.get(stem, ())}.values())
+    stems = {key[:-n] for n in range(4) if len(key) - n >= 6}
     return [
         entry for entry in candidates
-        if any(alias == key or (alias.startswith(key) and len(alias) - len(key) <= 3)
+        if any(alias == key or any(alias.startswith(stem) for stem in stems)
                for alias in (normalize_text(a) for a in entry["n"]) if len(alias) >= 5)
     ]
 
 
 def find_settlement(
     name: str, region: str | None = None, prefer_country: str | None = None,
+    exact_only: bool = False,
 ) -> Locality | None:
     """Resolve a settlement/village name, preferring the declared region."""
     matches = _settlement_matches(name)
+    if exact_only:
+        by_name, _ = _settlement_index()
+        key = re.sub(r"[^\w\s\-]", " ", normalize_text(name or "")).strip()
+        matches = [m for m in matches if key in {normalize_text(a) for a in m["n"]}]
     if not matches:
         return None
     target_region = canonical_region(region) if region else ""
@@ -1209,10 +1234,43 @@ def find_named_localities(
         if positions:
             found.append((locality, min(positions)))
     known = {normalize_text(loc.name) for loc, _ in found}
-    # Scan candidate words from the message against the settlement index.
-    for match in re.finditer(r"[А-Яа-яІіЇїЄєҐґA-Za-z\-]{4,}", text):
+    # Scan candidate words against the UA/RU settlement index only when a
+    # region is known: foreign news with no region must stay on the world
+    # city index, not match an incidental same-named Ukrainian village.
+    if len(found) >= 2:
+        return sorted(found, key=lambda item: item[1])[:limit]
+    by_name, _ = _settlement_index()
+    words = list(re.finditer(r"[А-Яа-яІіЇїЄєҐґA-Za-z\-]{4,}", text))
+    def to_locality(entry: dict) -> Locality | None:
+        region = canonical_region(entry.get("r") or "")
+        if target_region and region != target_region:
+            return None
+        return Locality(
+            name=entry["n"][0], aliases=tuple(entry["n"]),
+            region=region, district="",
+            lat=float(entry["y"]), lon=float(entry["x"]),
+        )
+    # Exact multi-word settlement names ("Новый Оскол", "Белая Берёзка").
+    for size in (3, 2):
+        for index in range(len(words) - size + 1):
+            group = words[index:index + size]
+            phrase = normalize_text(" ".join(m.group(0) for m in group))
+            for entry in by_name.get(phrase, ()):
+                locality = to_locality(entry)
+                if locality is None:
+                    continue
+                key = normalize_text(locality.name)
+                if key in known:
+                    continue
+                known.add(key)
+                found.append((locality, group[0].start()))
+    # Single-word names and conservative declensions. Without a region hint,
+    # only accept multi-character exact names to avoid incidental matches in
+    # world-wide news.
+    for match in words:
         word = match.group(0)
-        settlement = find_settlement(word, target_region or None)
+        settlement = find_settlement(word, target_region or None,
+                                     exact_only=not target_region)
         if settlement is None:
             continue
         key = normalize_text(settlement.name)
