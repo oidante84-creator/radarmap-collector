@@ -14,6 +14,7 @@ from .nlp.gazetteer import (
     geocode_point,
     locality_for_raion_ref,
     region_centre,
+    resolve_direction_targets,
     reverse_geocode,
 )
 from .schemas import Country, Event, EventStatus, EventType, RawEvent
@@ -115,47 +116,84 @@ def normalize(raw: RawEvent) -> Event:
                 metadata.setdefault("district", zone["district"])
 
     # Universal local-binding guardian for every source and every country:
-    # a report naming a district, locality, raion reference or direction target
-    # must be bound to that place's coordinates and polygon, never stacked on
-    # the oblast centre.
+    # a report naming localities, districts, raion references or direction
+    # targets is bound to the exact settlement/territory coordinates, and every
+    # named location gets its own entry for multiple markers/shading.
     if lat is not None and lon is not None and not metadata.get("no_map"):
         centre = region_centre(region)
         at_centre = centre is not None and (
             abs(lat - centre[0]) < 0.02 and abs(lon - centre[1]) < 0.02
         )
-        named = (
-            str(metadata.get("direction_target") or "")
-            or str(metadata.get("district") or "")
-            or str(metadata.get("locality") or "")
-        )
-        place_ref = str(metadata.get("place_ref") or "")
-        if named or place_ref.startswith("raion:"):
-            point = None
-            label = named
-            if place_ref.startswith("raion:"):
-                city = locality_for_raion_ref(place_ref, canonical_region(region))
-                if city:
-                    point = (city.lat, city.lon)
-                    label = label or city.name
-            if point is None and named:
-                point = geocode_point(named, region, country.value)
-            if point is not None:
-                zone = reverse_geocode(point[0], point[1])
-                inside = not zone or canonical_region(zone["region"]) == canonical_region(region)
-                if inside:
-                    move = at_centre and (
-                        not source_has_coords(raw.source)
-                        or bool(metadata.get("direction_target"))
-                        or place_ref.startswith("raion:")
-                    )
-                    if move and (abs(point[0] - lat) > 0.02 or abs(point[1] - lon) > 0.02):
-                        lat, lon = point
-                    if not metadata.get("locations") and label:
-                        metadata["locations"] = [{
-                            "type": "district", "name": label,
-                            "district": label, "region": region,
-                            "lat": point[0], "lon": point[1],
-                        }]
+        targets = resolve_direction_targets(raw.raw_text or "", region)
+        if not targets and metadata.get("direction_targets"):
+            targets = [
+                item for item in metadata["direction_targets"]
+                if isinstance(item, dict) and item.get("lat") is not None
+            ]
+        if targets:
+            metadata["direction_targets"] = targets
+            metadata["direction_target"] = targets[0].get("name") or metadata.get("direction_target", "")
+            metadata["direction_approximate"] = bool(targets[0].get("approximate"))
+            metadata["target_lat"] = targets[0]["lat"]
+            metadata["target_lon"] = targets[0]["lon"]
+            first = targets[0]
+            inside = not region or canonical_region(first.get("region") or region) == canonical_region(region)
+            if inside and (at_centre or not first.get("approximate")):
+                lat, lon = float(first["lat"]), float(first["lon"])
+            metadata["locations"] = [{
+                "type": "locality", "name": item.get("name") or "",
+                "district": item.get("district") or "",
+                "region": item.get("region") or region,
+                "lat": float(item["lat"]), "lon": float(item["lon"]),
+            } for item in targets]
+        else:
+            named = (
+                str(metadata.get("district") or "")
+                or str(metadata.get("locality") or "")
+            )
+            place_ref = str(metadata.get("place_ref") or "")
+            if named or place_ref.startswith("raion:"):
+                point = None
+                label = named
+                if place_ref.startswith("raion:"):
+                    city = locality_for_raion_ref(place_ref, canonical_region(region))
+                    if city:
+                        point = (city.lat, city.lon)
+                        label = label or city.name
+                if point is None and named:
+                    point = geocode_point(named, region, country.value)
+                if point is not None:
+                    zone = reverse_geocode(point[0], point[1])
+                    inside = not zone or canonical_region(zone["region"]) == canonical_region(region)
+                    if inside:
+                        move = at_centre and (
+                            not source_has_coords(raw.source)
+                            or place_ref.startswith("raion:")
+                        )
+                        if move and (abs(point[0] - lat) > 0.02 or abs(point[1] - lon) > 0.02):
+                            lat, lon = point
+                        if not metadata.get("locations") and label:
+                            metadata["locations"] = [{
+                                "type": "district", "name": label,
+                                "district": label, "region": region,
+                                "lat": point[0], "lon": point[1],
+                            }]
+        # Ensure every already-extracted location has real coordinates.
+        locations = metadata.get("locations")
+        if isinstance(locations, list) and locations:
+            enriched = []
+            for entry in locations:
+                if not isinstance(entry, dict):
+                    continue
+                item = dict(entry)
+                if item.get("lat") is None or item.get("lon") is None:
+                    point = geocode_point(str(item.get("name") or ""), region, country.value)
+                    if point:
+                        item["lat"], item["lon"] = point
+                if item.get("lat") is not None and item.get("lon") is not None:
+                    enriched.append(item)
+            if enriched:
+                metadata["locations"] = enriched
 
     title = f"{base_title} — {region}" if region else base_title
 
