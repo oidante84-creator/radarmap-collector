@@ -438,14 +438,24 @@ def _fix_neptun_direction_reports() -> None:
                 )
                 if votes:
                     expected = votes.most_common(1)[0][0]
-            resolved = resolve_direction_target(raw or "", expected)
-            if not resolved:
+            from .nlp.gazetteer import resolve_direction_targets
+            points = resolve_direction_targets(raw or "", expected)
+            if not points:
                 continue
-            place_lat, place_lon = float(resolved["lat"]), float(resolved["lon"])
-            region = resolved["region"]
+            place_lat, place_lon = float(points[0]["lat"]), float(points[0]["lon"])
+            region = points[0]["region"] or region
             meta["direction_report"] = True
-            meta["direction_target"] = resolved["name"]
-            meta["direction_approximate"] = bool(resolved["approximate"])
+            meta["direction_target"] = points[0]["name"]
+            meta["direction_approximate"] = bool(points[0].get("approximate"))
+            meta["direction_targets"] = points
+            meta["target_lat"] = place_lat
+            meta["target_lon"] = place_lon
+            if len(points) > 1:
+                meta["locations"] = [{
+                    "type": "locality", "name": item.get("name") or "",
+                    "district": "", "region": item.get("region") or region,
+                    "lat": float(item["lat"]), "lon": float(item["lon"]),
+                } for item in points]
             meta.setdefault("source_lat", lat)
             meta.setdefault("source_lng", lon)
             new_confidence = min(float(confidence or 0.5), 0.55)
