@@ -65,6 +65,14 @@ def _build_indexes() -> None:
         for alias in locality.aliases:
             names.add(normalize_text(alias))
         names.add(normalize_text(locality.name))
+    # Also slot settlement names from the GeoNames index so direction reports
+    # about different villages share one template instead of flooding the cache.
+    try:
+        from .gazetteer import _settlement_index
+        by_name, _ = _settlement_index()
+        names.update(by_name)
+    except Exception:
+        pass
     _NAME_SET = names
 
 
