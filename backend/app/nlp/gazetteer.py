@@ -7,6 +7,7 @@ Each entry: name variants, display region, country, lat, lon.
 
 from __future__ import annotations
 
+import gzip
 import json
 import re
 from dataclasses import dataclass
@@ -311,7 +312,7 @@ def canonical_region(name: str) -> str:
     return name.strip()
 
 
-_DIRECTION_RE = re.compile(r"курсом на\s+([^.,;]+)", re.IGNORECASE)
+_DIRECTION_RE = re.compile(r"курсом на\s+([^;\n]+)", re.IGNORECASE)
 
 
 def resolve_direction_target(text: str, source_region: str = "") -> dict | None:
@@ -324,28 +325,37 @@ def resolve_direction_target(text: str, source_region: str = "") -> dict | None:
     match = _DIRECTION_RE.search(text or "")
     if not match:
         return None
-    target = match.group(1).strip()
+    target = _TARGET_SPLIT_RE.split(match.group(1).split(".")[0])[0].strip(" ,.!?")
     if not target:
         return None
     src = canonical_region(source_region)
     ua_src = (src in UA_REGIONS or src in RU_DISPUTED_REGIONS
               or src == "Киевская область / Киев")
 
-    city = find_city_in_text(target, "UA")
-    if city is not None and ua_src:
-        return {"lat": city.lat, "lon": city.lon, "region": src,
-                "name": city.name, "approximate": False}
-
     def is_ua(region: str) -> bool:
         return (region in UA_REGIONS or region in RU_DISPUTED_REGIONS
                 or region == "Киевская область / Киев")
 
+    # Curated localities (OSM) and district centres in the declared region
+    # take precedence, then GeoNames settlement index, then global city index.
     places = find_locations(target)
     for place in places:
         region = canonical_region(place.get("region") or "")
         if src and region == src:
             return {"lat": place["lat"], "lon": place["lon"], "region": region,
                     "name": place.get("name") or target, "approximate": False}
+
+    settlement = find_settlement(target, src or None, "UA" if ua_src else None)
+    if settlement is not None:
+        return {"lat": settlement.lat, "lon": settlement.lon,
+                "region": settlement.region or src,
+                "name": settlement.name, "approximate": False}
+
+    city = find_city_in_text(target, "UA")
+    if city is not None and ua_src:
+        return {"lat": city.lat, "lon": city.lon, "region": src,
+                "name": city.name, "approximate": False}
+
     for place in places:
         region = canonical_region(place.get("region") or "")
         if is_ua(region):
@@ -357,6 +367,35 @@ def resolve_direction_target(text: str, source_region: str = "") -> dict | None:
             return {"lat": centre[0], "lon": centre[1], "region": src,
                     "name": target, "approximate": True}
     return None
+
+
+_TARGET_SPLIT_RE = re.compile(
+    r"[,;:]|\s+(?:та|і|и|and|або|или|за напрямком|в направлении)\s+", re.IGNORECASE
+)
+
+
+def resolve_direction_targets(text: str, source_region: str = "") -> list[dict]:
+    """Resolve every named direction target in a report, for multiple markers."""
+    match = _DIRECTION_RE.search(text or "")
+    if not match:
+        return []
+    raw = match.group(1).split(".")[0]
+    src = canonical_region(source_region)
+    result: list[dict] = []
+    seen: set[tuple[float, float]] = set()
+    for part in _TARGET_SPLIT_RE.split(raw):
+        name = part.strip(" .!?")
+        if len(name) < 4:
+            continue
+        point = resolve_direction_target(f"курсом на {name}", src)
+        if point is None:
+            continue
+        key = (round(point["lat"], 3), round(point["lon"], 3))
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(point)
+    return result
 
 
 def region_centre(name: str) -> tuple[float, float] | None:
@@ -1059,12 +1098,105 @@ LOCALITIES: tuple[Locality, ...] = (
 )
 
 
+@lru_cache(maxsize=1)
+def _settlement_index() -> tuple[dict[str, tuple], dict[str, tuple]]:
+    """GeoNames UA/RU settlements with Cyrillic aliases and canonical oblasts."""
+    path = Path(__file__).resolve().parent.parent / "data" / "localities_geo.json.gz"
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            entries = json.load(stream)
+    except (OSError, ValueError):
+        return {}, {}
+    by_name: dict[str, list[dict]] = {}
+    by_stem: dict[str, list[dict]] = {}
+    for entry in entries:
+        canonical = canonical_region(entry.get("r") or entry.get("region") or "")
+        names = {
+            normalize_text(alias) for alias in entry["n"]
+            if len(normalize_text(alias)) >= 4
+        }
+        names.add(normalize_text(entry["n"][0]))
+        for key in names:
+            bucket = by_name.setdefault(key, [])
+            bucket.append(entry)
+            stem_bucket = by_stem.setdefault(key[:6], [])
+            if entry not in stem_bucket:
+                stem_bucket.append(entry)
+    # Larger settlements first within each bucket.
+    for bucket in list(by_name.values()) + list(by_stem.values()):
+        bucket.sort(key=lambda item: (-int(item.get("p") or 0), item["n"][0]))
+    return by_name, {key: tuple(v) for key, v in by_stem.items()}
+
+
+def _settlement_matches(name: str) -> list[dict]:
+    """Exact name or declension/stem match against the settlement index."""
+    by_name, by_stem = _settlement_index()
+    key = re.sub(r"[^\w\s\-]", " ", normalize_text(name or "")).strip()
+    key = re.sub(r"\s+(село|селище|смт|місто|город|посёлок|деревня|громада|район)$", "", key).strip()
+    if len(key) < 4:
+        return []
+    exact = by_name.get(key)
+    if exact:
+        return list(exact)
+    if len(key) < 5:
+        return []
+    candidates = by_stem.get(key[:6], ())
+    return [
+        entry for entry in candidates
+        if any(alias == key or (alias.startswith(key) and len(alias) - len(key) <= 3)
+               for alias in (normalize_text(a) for a in entry["n"]) if len(alias) >= 5)
+    ]
+
+
+def find_settlement(
+    name: str, region: str | None = None, prefer_country: str | None = None,
+) -> Locality | None:
+    """Resolve a settlement/village name, preferring the declared region."""
+    matches = _settlement_matches(name)
+    if not matches:
+        return None
+    target_region = canonical_region(region) if region else ""
+    def acceptable(entry: dict) -> bool:
+        entry_region = canonical_region(entry.get("r") or "")
+        if target_region and entry_region != target_region:
+            return False
+        if prefer_country == "UA" and not (
+            entry.get("c") == "UA" or entry_region in UA_REGIONS
+            or entry_region in RU_DISPUTED_REGIONS
+        ):
+            return False
+        if prefer_country == "RU" and entry.get("c") != "RU" and entry_region not in RU_DISPUTED_REGIONS:
+            return False
+        return True
+    scoped = [entry for entry in matches if acceptable(entry)]
+    if not scoped:
+        return None
+    chosen = scoped[0]
+    # Preserve source spelling when it is one of the settlement's aliases.
+    wanted = normalize_text(name)
+    raw_name = next(
+        (alias for alias in chosen["n"] if normalize_text(alias) == wanted),
+        chosen["n"][0],
+    )
+    return Locality(
+        name=raw_name, aliases=tuple(chosen["n"]),
+        region=canonical_region(chosen.get("r") or ""),
+        district="", lat=float(chosen["y"]), lon=float(chosen["x"]),
+    )
+
+
 def find_named_localities(
     text: str, region: str | None = None, limit: int = 6,
 ) -> list[tuple[Locality, int]]:
-    """Curated localities mentioned in the text, in order of appearance."""
+    """Named localities mentioned in the text, in order of appearance.
+
+    Combines curated localities with the GeoNames UA/RU settlement index so
+    small Ukrainian villages (Розумівка, Білозерське, ...) are placed on the
+    actual settlement rather than on the oblast centre.
+    """
     lowered = normalize_text(text)
     preferred = normalize_text(region) if region else ""
+    target_region = canonical_region(region) if region else ""
     found: list[tuple[Locality, int]] = []
     for locality in LOCALITIES:
         if preferred and normalize_text(locality.region) != preferred:
@@ -1076,6 +1208,18 @@ def find_named_localities(
         ]
         if positions:
             found.append((locality, min(positions)))
+    known = {normalize_text(loc.name) for loc, _ in found}
+    # Scan candidate words from the message against the settlement index.
+    for match in re.finditer(r"[А-Яа-яІіЇїЄєҐґA-Za-z\-]{4,}", text):
+        word = match.group(0)
+        settlement = find_settlement(word, target_region or None)
+        if settlement is None:
+            continue
+        key = normalize_text(settlement.name)
+        if key in known:
+            continue
+        known.add(key)
+        found.append((settlement, match.start()))
     return sorted(found, key=lambda item: item[1])[:limit]
 
 
@@ -1217,6 +1361,9 @@ def geocode_point(
         if any(normalize_text(alias) == key for alias in locality.aliases):
             if not region or normalize_text(locality.region) == normalize_text(region):
                 return locality.lat, locality.lon
+    settlement = find_settlement(name, region, prefer_country)
+    if settlement is not None:
+        return settlement.lat, settlement.lon
     city = find_city_in_text(name, prefer_country, region)
     if city and region:
         # A region without a bbox (e.g. ЛНР) cannot constrain the city index:
