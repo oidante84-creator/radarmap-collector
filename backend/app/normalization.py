@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime, timedelta, timezone
 
 from .lifetime import ttl_minutes
@@ -55,6 +56,50 @@ COORD_SOURCES = (
 def source_has_coords(source: str) -> bool:
     lowered = source.lower()
     return any(name in lowered for name in COORD_SOURCES)
+
+
+_LIST_SPLIT_RE = re.compile(
+    r"[,;]|\s+(?:в направлении|у напрямку|и далее|далее|та|і|и|and)\s+",
+    re.IGNORECASE,
+)
+
+
+def _additional_locations(text: str, region: str, country: Country) -> list[dict]:
+    """Resolve every locality named in a listing/direction report."""
+    if not text or not region:
+        return []
+    from .nlp.gazetteer import find_settlement
+    found: list[dict] = []
+    for part in _LIST_SPLIT_RE.split(text):
+        words = re.findall(r"[А-Яа-яІіЇїЄєҐґA-Za-z\-]{5,}", part)
+        for size in (2, 1):
+            for index in range(len(words) - size + 1):
+                name = " ".join(words[index:index + size])
+                settlement = find_settlement(name, region, country.value, fuzzy=True)
+                if settlement is None:
+                    continue
+                item = {
+                    "type": "locality", "name": settlement.name,
+                    "district": "", "region": settlement.region or region,
+                    "lat": settlement.lat, "lon": settlement.lon,
+                }
+                # Merge points within ~1 km (spelling variants of one village).
+                if any(haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 1
+                       for x in found):
+                    continue
+                found.append(item)
+                break
+    # Drop distant fuzzy-only matches that cannot belong to the same cluster
+    # of localities named in one message.
+    if len(found) > 1:
+        close = [
+            item for item in found
+            if any(haversine_km(item["lat"], item["lon"], other["lat"], other["lon"]) < 60
+                   for other in found if other is not item)
+        ]
+        if close:
+            found = close
+    return found
 
 
 def to_utc(value: datetime) -> datetime:
@@ -141,12 +186,21 @@ def normalize(raw: RawEvent) -> Event:
             inside = not region or canonical_region(first.get("region") or region) == canonical_region(region)
             if inside and (at_centre or not first.get("approximate")):
                 lat, lon = float(first["lat"]), float(first["lon"])
-            metadata["locations"] = [{
-                "type": "locality", "name": item.get("name") or "",
-                "district": item.get("district") or "",
-                "region": item.get("region") or region,
-                "lat": float(item["lat"]), "lon": float(item["lon"]),
-            } for item in targets]
+            merged = list(metadata.get("locations") or [])
+            seen_pts = {(round(float(x.get("lat") or 0), 3), round(float(x.get("lon") or 0), 3))
+                        for x in merged if isinstance(x, dict) and x.get("lat") is not None}
+            for item in targets:
+                location = {
+                    "type": "locality", "name": item.get("name") or "",
+                    "district": item.get("district") or "",
+                    "region": item.get("region") or region,
+                    "lat": float(item["lat"]), "lon": float(item["lon"]),
+                }
+                point = (round(location["lat"], 3), round(location["lon"], 3))
+                if point not in seen_pts:
+                    seen_pts.add(point)
+                    merged.append(location)
+            metadata["locations"] = merged
         else:
             named = (
                 str(metadata.get("district") or "")
@@ -195,6 +249,39 @@ def normalize(raw: RawEvent) -> Event:
                     enriched.append(item)
             if enriched:
                 metadata["locations"] = enriched
+        # Multi-location listings ("в направлении X, Y, Z") must produce a
+        # marker/shading for every named locality, for all sources and countries.
+        extra = _additional_locations(raw.raw_text or "", region, country)
+        if extra:
+            merged = list(metadata.get("locations") or [])
+            seen = {(round(float(x.get("lat") or 0), 3), round(float(x.get("lon") or 0), 3))
+                    for x in merged if isinstance(x, dict) and x.get("lat") is not None}
+            for item in extra:
+                key = (round(item["lat"], 3), round(item["lon"], 3))
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(item)
+            metadata["locations"] = merged
+        # Final dedup of near-identical spelling variants and distant outliers.
+        locations = metadata.get("locations")
+        if isinstance(locations, list) and len(locations) > 1:
+            unique: list[dict] = []
+            for item in locations:
+                if not isinstance(item, dict) or item.get("lat") is None:
+                    continue
+                if any(haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 1
+                       for x in unique):
+                    continue
+                unique.append(item)
+            if len(unique) > 1:
+                clustered = [
+                    item for item in unique
+                    if any(haversine_km(item["lat"], item["lon"], other["lat"], other["lon"]) < 60
+                           for other in unique if other is not item)
+                ]
+                if clustered:
+                    unique = clustered
+            metadata["locations"] = unique
 
     route_event_type = raw.event_type
     if is_route_alert(raw.raw_text or "", metadata) and not metadata.get("no_map"):
