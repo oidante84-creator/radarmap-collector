@@ -1170,7 +1170,7 @@ def _settlement_matches(name: str) -> list[dict]:
 
 def find_settlement(
     name: str, region: str | None = None, prefer_country: str | None = None,
-    exact_only: bool = False,
+    exact_only: bool = False, fuzzy: bool = False,
 ) -> Locality | None:
     """Resolve a settlement/village name, preferring the declared region."""
     matches = _settlement_matches(name)
@@ -1178,6 +1178,16 @@ def find_settlement(
         by_name, _ = _settlement_index()
         key = re.sub(r"[^\w\s\-]", " ", normalize_text(name or "")).strip()
         matches = [m for m in matches if key in {normalize_text(a) for a in m["n"]}]
+    if not matches and fuzzy and region:
+        # One-character transliteration/typo tolerance for long names, only
+        # inside the declared region (e.g. Новоселидовка ~ Новоселівка).
+        key = normalize_text(name or "")
+        if len(key) >= 10:
+            by_name, _ = _settlement_index()
+            for alias, entries in by_name.items():
+                if len(alias) >= 10 and alias[:6] == key[:6] \
+                        and SequenceMatcher(None, alias, key).ratio() >= 0.85:
+                    matches.extend(entries)
     if not matches:
         return None
     target_region = canonical_region(region) if region else ""
@@ -1237,9 +1247,10 @@ def find_named_localities(
     # Scan candidate words against the UA/RU settlement index only when a
     # region is known: foreign news with no region must stay on the world
     # city index, not match an incidental same-named Ukrainian village.
-    if len(found) >= 2:
-        return sorted(found, key=lambda item: item[1])[:limit]
     by_name, _ = _settlement_index()
+    # With >=2 curated matches we still add exact settlement-name matches,
+    # but skip fuzzy declensions to avoid incidental noise.
+    exact_only = len(found) >= 2
     words = list(re.finditer(r"[А-Яа-яІіЇїЄєҐґA-Za-z\-]{4,}", text))
     def to_locality(entry: dict) -> Locality | None:
         region = canonical_region(entry.get("r") or "")
@@ -1270,7 +1281,7 @@ def find_named_localities(
     for match in words:
         word = match.group(0)
         settlement = find_settlement(word, target_region or None,
-                                     exact_only=not target_region)
+                                     exact_only=exact_only or not target_region)
         if settlement is None:
             continue
         key = normalize_text(settlement.name)
