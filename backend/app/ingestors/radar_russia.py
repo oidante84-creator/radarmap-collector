@@ -130,7 +130,7 @@ class RadarRussiaIngestor(Ingestor):
 
             if parsed is not None:
                 # Resolve a source-named district inside the source region.
-                if (parsed.lat is None or parsed.lon is None) and hint:
+                if hint:
                     for district in (item.get("districts") or []):
                         point = geocode_point(str(district), hint)
                         if point:
