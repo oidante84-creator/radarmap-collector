@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from .lifetime import ttl_minutes
+from .nlp.extractor import informational_flags
 from .nlp.routes import ROUTE_COLOR, is_route_alert, route_geometry
 from .nlp.gazetteer import (
     RU_REGION_CENTRES,
@@ -19,7 +22,7 @@ from .nlp.gazetteer import (
     resolve_direction_targets,
     reverse_geocode,
 )
-from .schemas import Country, Event, EventStatus, EventType, RawEvent
+from .schemas import Country, Event, EventStatus, EventSubtype, EventType, RawEvent
 
 TYPE_TITLES = {
     "air_raid_alert": "Воздушная тревога",
@@ -42,11 +45,13 @@ SUBTYPE_TITLES = {
     "airport_closed": "Аэропорт закрыт",
     "bridge_closed": "Перекрытие движения",
     "unknown": "",
+    "bek": "БЭК",
 }
 
 
 # These sources publish real coordinates; text-based geocoding must never
 # override them when a locality name is ambiguous (e.g. Нововасилівка).
+
 COORD_SOURCES = (
     "neptun.in.ua", "nasa_firms", "radar-map.ru", "alerts.com.ua",
     "tzevaadom", "israel", "radar-russia.ru",
@@ -64,19 +69,56 @@ _LIST_SPLIT_RE = re.compile(
 )
 
 
+def _region_noise(name: str, regions: list[str]) -> bool:
+    """True when a 'locality' is really an oblast/region name or its centre."""
+    from .nlp.gazetteer import canonical_region, normalize_text
+    n = normalize_text(name or "")
+    if len(n) < 4:
+        return True
+    for item in regions:
+        base = normalize_text(canonical_region(item).split(" область")[0].split(" край")[0])
+        if len(base) >= 5 and (n in base or base in n):
+            return True
+    return False
+
+
 def _additional_locations(text: str, region: str, country: Country) -> list[dict]:
     """Resolve every locality named in a listing/direction report."""
     if not text or not region:
         return []
-    from .nlp.gazetteer import find_settlement
+    from .nlp.gazetteer import find_explicit_regions, find_settlement, canonical_region, normalize_text, RU_REGION_CENTRES, country_for_region
+    regions = list(find_explicit_regions(text)) + ([region] if region else [])
+    cleaned = text
+    for name in set(regions):
+        if len(name) >= 5:
+            cleaned = re.sub(re.escape(name), " ", cleaned, flags=re.IGNORECASE)
+    # Build set of region centre names for noise filtering.
+    region_centres = set()
+    if region:
+        rc = canonical_region(region)
+        if rc:
+            base = rc.split(" область")[0].split(" край")[0]
+            if base:
+                region_centres.add(normalize_text(base))
+    for rname in regions:
+        rc = canonical_region(rname)
+        if rc:
+            base = rc.split(" область")[0].split(" край")[0]
+            if base:
+                region_centres.add(normalize_text(base))
     found: list[dict] = []
-    for part in _LIST_SPLIT_RE.split(text):
+    for part in _LIST_SPLIT_RE.split(cleaned):
         words = re.findall(r"[А-Яа-яІіЇїЄєҐґA-Za-z\-]{5,}", part)
         for size in (2, 1):
             for index in range(len(words) - size + 1):
                 name = " ".join(words[index:index + size])
-                settlement = find_settlement(name, region, country.value, fuzzy=True)
+                settlement = find_settlement(name, region, country.value)
                 if settlement is None:
+                    continue
+                # Filter out region centres that are mistaken for localities.
+                # Check against known region centres (e.g. "Днепр" for "Днепропетровская область").
+                settl_norm = normalize_text(settlement.name)
+                if settl_norm in region_centres:
                     continue
                 item = {
                     "type": "locality", "name": settlement.name,
@@ -102,6 +144,178 @@ def _additional_locations(text: str, region: str, country: Country) -> list[dict
     return found
 
 
+_NEARBY_RE = re.compile(
+    r"и\s+близлежащ|и\s+ближайш|и\s+прилегающ|и\s+окрестност|"
+    r"та\s+прилегл|з\s+навколишн|в\s+окрестностях",
+    re.IGNORECASE,
+)
+_DISTRICT_DATA: tuple[dict, dict] | None = None
+
+
+def _district_data() -> tuple[dict, dict]:
+    """Load district centres and polygons once, keyed by (name, region)."""
+    global _DISTRICT_DATA
+    if _DISTRICT_DATA is not None:
+        return _DISTRICT_DATA
+    base = Path(__file__).resolve().parent / "data"
+    centres: dict[tuple[str, str], dict] = {}
+    polygons: dict[tuple[str, str], dict] = {}
+    try:
+        for item in json.loads((base / "districts.json").read_text(encoding="utf-8")):
+            centres[(item["name"], item["region"])] = item
+        for item in json.loads((base / "district_geometry.json").read_text(encoding="utf-8")):
+            polygons[(item["n"], item["r"])] = item
+    except (OSError, ValueError, KeyError):
+        pass
+    _DISTRICT_DATA = (centres, polygons)
+    return _DISTRICT_DATA
+
+
+def _point_in_ring(lat: float, lon: float, ring: list[list[float]]) -> bool:
+    inside = False
+    j = len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = ring[i][1], ring[i][0]
+        xj, yj = ring[j][1], ring[j][0]
+        if ((yi > lat) != (yj > lat)) and (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _poly_distance(a: dict, b: dict) -> float:
+    """Approximate minimum km distance between two district polygons."""
+    ba, bb = a["b"], b["b"]
+    if ba[2] < bb[0] or bb[2] < ba[0] or ba[3] < bb[1] or bb[3] < ba[1]:
+        return 999.0
+    kx = math.cos(math.radians((a["b"][0] + a["b"][2]) / 2))
+    best = 999.0
+    for first, second in ((a["p"], b["p"]), (b["p"], a["p"])):
+        for pt in first:
+            px, py = pt[1] * kx, pt[0]
+            for i in range(len(second)):
+                a0, b0 = second[i], second[(i + 1) % len(second)]
+                ax, ay = a0[1] * kx, a0[0]
+                bx, by = b0[1] * kx, b0[0]
+                dx, dy = bx - ax, by - ay
+                norm = dx * dx + dy * dy
+                t = 0.0 if norm == 0 else max(0.0, min(1.0,
+                    ((px - ax) * dx + (py - ay) * dy) / norm))
+                d = math.hypot(px - (ax + t * dx), py - (ay + t * dy)) * 111.32
+                if d < best:
+                    best = d
+                    if best < 0.2:
+                        return best
+    return best
+
+
+def _nearby_district_locations(
+    text: str, region: str, lat: float | None, lon: float | None,
+    existing: list[dict],
+) -> list[dict]:
+    """«Город и близлежащие»: the named place plus settlements of adjacent districts."""
+    if not _NEARBY_RE.search(text or ""):
+        return []
+    centres, polygons = _district_data()
+    if not polygons:
+        return []
+    anchor = None
+    for item in existing:
+        if isinstance(item, dict) and item.get("lat") is not None and item.get("lon") is not None:
+            anchor = (float(item["lat"]), float(item["lon"]))
+            break
+    if anchor is None and lat is not None and lon is not None:
+        anchor = (float(lat), float(lon))
+    if anchor is None:
+        return []
+    region_key = canonical_region(region) if region else ""
+    same_region = [p for p in polygons.values() if not region_key
+                   or canonical_region(p["r"]) == region_key]
+    if not same_region:
+        return []
+    home = next(
+        (p for p in same_region
+         if p["b"][0] <= anchor[0] <= p["b"][2] and p["b"][1] <= anchor[1] <= p["b"][3]
+         and _point_in_ring(anchor[0], anchor[1], p["p"])),
+        None,
+    )
+    if home is None:
+        home = min(
+            same_region,
+            key=lambda p: haversine_km(
+                anchor[0], anchor[1],
+                (p["b"][0] + p["b"][2]) / 2, (p["b"][1] + p["b"][3]) / 2,
+            ),
+        )
+    found: list[dict] = []
+    for other in same_region:
+        if other is home:
+            continue
+        if _poly_distance(home, other) > 5.0:
+            continue
+        key = (other["n"], other["r"])
+        centre = centres.get(key)
+        if centre is None:
+            continue
+        found.append({
+            "type": "district", "name": other["n"], "district": other["n"],
+            "region": other["r"], "lat": float(centre["lat"]), "lon": float(centre["lon"]),
+        })
+    # Adjacent districts only — no route lines, no distant regional noise.
+    return found[:14]
+
+
+# Coastal anchors (lat, lon) in the Black Sea / Sea of Azov where БЭК reports
+# occur. Used to place a maritime БЭК icon in water near the named locations.
+SEA_ANCHORS: tuple[tuple[str, str, float, float], ...] = (
+    ("керч|крымск.*мост|керченск", "Керченский пролив / Крымский мост", 45.295, 36.555),
+    ("керч", "Чёрное море у Керчи", 45.270, 36.430),
+    ("феодоси", "Чёрное море у Феодосии", 44.985, 35.390),
+    ("судак", "Чёрное море у Судака", 44.380, 35.800),
+    ("алушт|ялт", "Чёрное море у Алушты", 44.390, 34.260),
+    ("севастопол", "Чёрное море у Севастополя", 44.500, 33.450),
+    ("евпатори", "Чёрное море у Евпатории", 45.120, 33.180),
+    ("тарханкут|черноморск", "Чёрное море у Тарханкута", 45.350, 32.450),
+    ("керч|азов", "Азовское море у Керчи", 45.430, 36.680),
+    ("бердянск", "Азовское море у Бердянска", 46.660, 36.760),
+    ("мариупол", "Азовское море у Мариуполя", 47.040, 37.640),
+    ("анап", "Чёрное море у Анапы", 44.980, 37.250),
+    ("новороссийск", "Чёрное море у Новороссийска", 44.680, 37.720),
+    ("геленджик", "Чёрное море у Геленджика", 44.520, 38.000),
+    ("туапс", "Чёрное море у Туапсе", 44.080, 39.020),
+    ("одесс|одісс", "Чёрное море у Одессы", 46.400, 30.650),
+)
+
+
+def _bek_sea_point(
+    text: str, lat: float | None, lon: float | None, locations: list[dict],
+) -> tuple[float, float] | None:
+    """Place a БЭК marker on water near the locations named in the message."""
+    refs: list[tuple[float, float]] = []
+    for item in locations:
+        if isinstance(item, dict) and item.get("lat") is not None and item.get("lon") is not None:
+            refs.append((float(item["lat"]), float(item["lon"])))
+    if lat is not None and lon is not None and not refs:
+        refs.append((float(lat), float(lon)))
+    if not refs:
+        return None
+    lowered = (text or "").lower()
+    best, best_score = None, -1.0
+    for keywords, _, sea_lat, sea_lon in SEA_ANCHORS:
+        score = 0.0
+        near = False
+        for ref_lat, ref_lon in refs:
+            d = haversine_km(ref_lat, ref_lon, sea_lat, sea_lon)
+            if d <= 65:
+                near = True
+                score += max(0.0, 1.0 - d / 65.0)
+        if near and re.search(keywords, lowered):
+            score += 5.0
+        if near and score > best_score:
+            best_score, best = score, (sea_lat, sea_lon)
+    return best
+
+
 def to_utc(value: datetime) -> datetime:
     """Return an aware UTC datetime (SQLite drops offsets, so normalize first)."""
     if value.tzinfo is None:
@@ -111,12 +325,42 @@ def to_utc(value: datetime) -> datetime:
 
 def normalize(raw: RawEvent) -> Event:
     """Validate, enrich and assign identity to a raw event."""
+    from .nlp.gazetteer import geocode_point, canonical_region
     now = datetime.now(timezone.utc)
     timestamp = to_utc(raw.timestamp) if raw.timestamp else now
-
     lat, lon, geometry = raw.lat, raw.lon, raw.geometry
+    region = raw.region.strip()
+    metadata = dict(raw.metadata) if raw.metadata else {}
     if geometry is not None and geometry.type == "Point" and len(geometry.coordinates) == 2:
         lon, lat = float(geometry.coordinates[0]), float(geometry.coordinates[1])
+
+    # Universal informational guard for every ingestor/source/country: long
+    # news, utility reports and retrospective mentions of past strikes stay in
+    # the feed only and never produce a threat icon, shading or route line.
+    info_only, info_clear = informational_flags(raw.raw_text or "")
+    if info_only:
+        meta = dict(metadata)
+        meta.update({"informational": True, "feed_only": True})
+        if info_clear:
+            meta["clear_region"] = True
+        if not (raw.event_type == EventType.MARITIME and raw.subtype == EventSubtype.BEK):
+            meta["no_map"] = True
+        return Event(
+            **raw.model_dump(exclude={
+                "timestamp", "lat", "lon", "geometry", "region", "country", "scope",
+                "metadata", "event_type", "subtype",
+            }),
+            event_type=EventType.OTHER,
+            subtype=EventSubtype.UNKNOWN,
+            lat=lat, lon=lon,
+            region=region,
+            country=Country(country_for_region(region, raw.country.value)),
+            scope=raw.metadata.get("scope", "oblast"),
+            metadata=meta,
+            timestamp=timestamp,
+            status=EventStatus.ACTIVE,
+            expires_at=None,
+        )
 
     if lat is not None and not -90 <= lat <= 90:
         raise ValueError(f"invalid latitude: {lat}")
@@ -125,21 +369,34 @@ def normalize(raw: RawEvent) -> Event:
 
     subtype_title = SUBTYPE_TITLES.get(raw.subtype.value, "")
     base_title = subtype_title or TYPE_TITLES.get(raw.event_type.value, "Событие")
-    region = raw.region.strip()
-    scope = raw.metadata.get("scope") or (
-        "district" if "район" in region.lower() or (raw.lat is not None and raw.lon is not None)
-        else "oblast"
-    )
-    country = Country(country_for_region(region, raw.country.value))
-    metadata = dict(raw.metadata)
+    country = raw.country
+    scope = raw.metadata.get("scope", "oblast")
+
+    # If lat/lon are still unassigned but metadata has locations with coordinates,
+    # use the first location's coordinates (this handles multi-locality messages
+    # where extract_event sets lat/lon=None but preserves locations in metadata).
     if lat is None and lon is None and geometry is None:
-        # Highway/route reports often name no settlement. Keep the source
-        # wording in the feed, but never draw a marker at (0,0).
-        metadata["no_map"] = True
-        lat, lon = 0.0, 0.0
+        locations = metadata.get("locations") or []
+        for loc in locations:
+            if isinstance(loc, dict) and loc.get("lat") is not None and loc.get("lon") is not None:
+                lat, lon = float(loc["lat"]), float(loc["lon"])
+                break
+        if lat is None or lon is None:
+            # Maritime/BЭK threats: do not set no_map, marker on water
+            if raw.event_type == EventType.MARITIME and raw.subtype == EventSubtype.BEK:
+                # Maritime threat: keep lat/lon as 0.0 but do not set no_map
+                # The UI will handle placing the marker on water based on coastline text
+                lat, lon = 0.0, 0.0
+            else:
+                # No usable location coords: keep (0,0) but flag no_map so the UI
+                # knows not to draw a marker there.
+                metadata["no_map"] = True
+                lat, lon = 0.0, 0.0
     # One report may name several territories ("Брянская, Курская,
-    # Орловская области"). Keep all of them so every region is drawn.
-    territories = find_regions_in_text(raw.raw_text or "", country.value, region)
+    # Орловская область"). Keep all of them so every region is drawn.
+
+
+    territories = find_regions_in_text(raw.raw_text or "", raw.country.value, region)
     if territories and not metadata.get("regions"):
         metadata["regions"] = territories
     if source_has_coords(raw.source) and lat is not None and lon is not None:
@@ -182,6 +439,7 @@ def normalize(raw: RawEvent) -> Event:
             metadata["direction_approximate"] = bool(targets[0].get("approximate"))
             metadata["target_lat"] = targets[0]["lat"]
             metadata["target_lon"] = targets[0]["lon"]
+            from .nlp.gazetteer import canonical_region
             first = targets[0]
             inside = not region or canonical_region(first.get("region") or region) == canonical_region(region)
             if inside and (at_centre or not first.get("approximate")):
@@ -211,6 +469,7 @@ def normalize(raw: RawEvent) -> Event:
                 point = None
                 label = named
                 if place_ref.startswith("raion:"):
+                    from .nlp.gazetteer import locality_for_raion_ref, canonical_region
                     city = locality_for_raion_ref(place_ref, canonical_region(region))
                     if city:
                         point = (city.lat, city.lon)
@@ -233,59 +492,94 @@ def normalize(raw: RawEvent) -> Event:
                                 "district": label, "region": region,
                                 "lat": point[0], "lon": point[1],
                             }]
-        # Ensure every already-extracted location has real coordinates.
-        locations = metadata.get("locations")
-        if isinstance(locations, list) and locations:
-            enriched = []
-            for entry in locations:
-                if not isinstance(entry, dict):
-                    continue
-                item = dict(entry)
-                if item.get("lat") is None or item.get("lon") is None:
-                    point = geocode_point(str(item.get("name") or ""), region, country.value)
-                    if point:
-                        item["lat"], item["lon"] = point
-                if item.get("lat") is not None and item.get("lon") is not None:
-                    enriched.append(item)
-            if enriched:
-                metadata["locations"] = enriched
-        # Multi-location listings ("в направлении X, Y, Z") must produce a
-        # marker/shading for every named locality, for all sources and countries.
-        extra = _additional_locations(raw.raw_text or "", region, country)
-        if extra:
-            merged = list(metadata.get("locations") or [])
-            seen = {(round(float(x.get("lat") or 0), 3), round(float(x.get("lon") or 0), 3))
-                    for x in merged if isinstance(x, dict) and x.get("lat") is not None}
-            for item in extra:
-                key = (round(item["lat"], 3), round(item["lon"], 3))
-                if key not in seen:
-                    seen.add(key)
-                    merged.append(item)
-            metadata["locations"] = merged
-        # Final dedup of near-identical spelling variants and distant outliers.
-        locations = metadata.get("locations")
-        if isinstance(locations, list) and len(locations) > 1:
-            unique: list[dict] = []
-            for item in locations:
-                if not isinstance(item, dict) or item.get("lat") is None:
-                    continue
-                if any(haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 1
-                       for x in unique):
-                    continue
-                unique.append(item)
-            if len(unique) > 1:
-                clustered = [
-                    item for item in unique
-                    if any(haversine_km(item["lat"], item["lon"], other["lat"], other["lon"]) < 60
-                           for other in unique if other is not item)
-                ]
-                if clustered:
-                    unique = clustered
-            metadata["locations"] = unique
+    # Ensure every already-extracted location has real coordinates.
+    locations = metadata.get("locations")
+    if isinstance(locations, list) and locations:
+        enriched = []
+        for entry in locations:
+            if not isinstance(entry, dict):
+                continue
+            item = dict(entry)
+            if item.get("lat") is None or item.get("lon") is None:
+                from .nlp.gazetteer import geocode_point
+                point = geocode_point(str(item.get("name") or ""), region, country.value)
+                if point:
+                    item["lat"], item["lon"] = point
+            if item.get("lat") is not None and item.get("lon") is not None:
+                enriched.append(item)
+        if enriched:
+            metadata["locations"] = enriched
+    # Multi-location listings ("в направлении X, Y, Z") must produce a
+    # marker/shading for every named locality, for all sources and countries.
+    extra = _additional_locations(raw.raw_text or "", region, raw.country)
+    if extra:
+        merged = list(metadata.get("locations") or [])
+        seen = {(round(float(x.get("lat") or 0), 3), round(float(x.get("lon") or 0), 3))
+                for x in merged if isinstance(x, dict) and x.get("lat") is not None}
+        for item in extra:
+            key = (round(item["lat"], 3), round(item["lon"], 3))
+            if key not in seen:
+                seen.add(key)
+                merged.append(item)
+        metadata["locations"] = merged
+    # «Геленджик и близлежащие»: mark the named place and every settlement
+    # whose district borders its district, without inventing route lines.
+    nearby = _nearby_district_locations(
+        raw.raw_text or "", region, lat, lon,
+        list(metadata.get("locations") or []),
+    )
+    if nearby:
+        merged = list(metadata.get("locations") or [])
+        seen = {(round(float(x.get("lat") or 0), 3), round(float(x.get("lon") or 0), 3))
+                for x in merged if isinstance(x, dict) and x.get("lat") is not None}
+        for item in nearby:
+            key = (round(item["lat"], 3), round(item["lon"], 3))
+            if key not in seen:
+                seen.add(key)
+                merged.append(item)
+        metadata["locations"] = merged
+    # Final cleanup: drop oblast/region names mistaken for localities,
+    # merge spelling variants, and snap a single named village onto its
+    # exact coordinates (no duplicate icons offset from the settlement).
+    from .nlp.gazetteer import find_explicit_regions
+    mentioned_regions = list(find_explicit_regions(raw.raw_text or ""))
+    if region:
+        mentioned_regions.append(region)
+    locations = metadata.get("locations")
+    if isinstance(locations, list) and locations:
+        unique: list[dict] = []
+        for item in locations:
+            if not isinstance(item, dict) or item.get("lat") is None:
+                continue
+            if _region_noise(str(item.get("name") or ""), mentioned_regions):
+                continue
+            if any(haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 1
+                   for x in unique):
+                continue
+            unique.append(item)
+        if len(unique) > 1:
+            # «И близлежащие» spans all districts neighbouring the named one;
+            # allow a wider cluster radius so remote neighbouring district
+            # centres are not discarded.
+            radius = 120 if _NEARBY_RE.search(raw.raw_text or "") else 60
+            clustered = [
+                item for item in unique
+                if any(haversine_km(item["lat"], item["lon"], other["lat"], other["lon"]) < radius
+                       for other in unique if other is not item)
+            ]
+            if clustered:
+                unique = clustered
+        if len(unique) == 1 and unique[0].get("type") == "locality":
+            place = unique[0]
+            if haversine_km(lat, lon, place["lat"], place["lon"]) < 30:
+                lat, lon = float(place["lat"]), float(place["lon"])
+                unique = []
+        metadata["locations"] = unique
 
+    is_bek = raw.event_type == EventType.MARITIME and raw.subtype == EventSubtype.BEK
     route_event_type = raw.event_type
-    if is_route_alert(raw.raw_text or "", metadata) and not metadata.get("no_map"):
-        line = route_geometry(raw.raw_text or "", region)
+    if not is_bek and is_route_alert(raw.raw_text or "", metadata) and not metadata.get("no_map"):
+        line = route_geometry(raw.raw_text or "", region, raw.country.value, metadata)
         if line:
             metadata["route_line"] = {
                 "name": line["name"], "coords": line["coords"], "color": ROUTE_COLOR,
@@ -295,14 +589,31 @@ def normalize(raw: RawEvent) -> Event:
                 metadata["chain_type"] = "uav_area_alert"
             # Place the danger/alert icon on the route segment inside the
             # declared region (midpoint when the corridor spans several areas).
-            zone = canonical_region(region) if region else ""
-            inside = [
-                point for point in line["coords"]
-                if (z := reverse_geocode(point[0], point[1]))
-                and (not zone or canonical_region(z["region"]) == zone)
-            ] or line["coords"]
-            mid = inside[len(inside) // 2]
-            lat, lon = float(mid[0]), float(mid[1])
+            local_places = [
+                item for item in (metadata.get("locations") or [])
+                if isinstance(item, dict) and item.get("type") == "locality"
+                and item.get("lat") is not None
+            ]
+            if local_places:
+                lat, lon = float(local_places[0]["lat"]), float(local_places[0]["lon"])
+            else:
+                zone = canonical_region(region) if region else ""
+                inside = [
+                    point for point in line["coords"]
+                    if (z := reverse_geocode(point[0], point[1]))
+                    and (not zone or canonical_region(z["region"]) == zone)
+                ] or line["coords"]
+                mid = inside[len(inside) // 2]
+                lat, lon = float(mid[0]), float(mid[1])
+
+    # БЭК is a surface maritime drone: place its icon on water near the
+    # localities named in the report, never on the land settlement itself.
+    if is_bek:
+        sea = _bek_sea_point(raw.raw_text or "", lat, lon, list(metadata.get("locations") or []))
+        if sea is not None:
+            lat, lon = sea
+            metadata["sea_point"] = {"lat": sea[0], "lon": sea[1]}
+        metadata.pop("no_map", None)
 
     title = f"{base_title} — {region}" if region else base_title
 
