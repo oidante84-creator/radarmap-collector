@@ -51,6 +51,8 @@ PATTERNS: list[tuple[EventType, EventSubtype, tuple[str, ...], float]] = [
      ("каб", "управляемая авиабомба", "керована авіабомб", "kab"), 0.8),
     (EventType.STRIKE, EventSubtype.UNKNOWN,
      ("прилёт", "прилет", "удар", "взрыв", "попадание", "разрушени"), 0.7),
+    (EventType.MARITIME, EventSubtype.BEK,
+    ("беки", "бэк", "беспилотное судно", "бплА на воде", "морское"), 0.8),
     (EventType.AIR_DEFENSE, EventSubtype.UNKNOWN,
      ("пво", "сбил", "сбиты", "перехват", "работа зениток"), 0.7),
 ]
@@ -73,6 +75,9 @@ STOP_PHRASES = (
     "знеструмлен", "електромереж", "енергетик", "графіки знеструмлень",
     "замерзли", "після російських обстрілів", "після обстрілів",
     "внаслідок обстріл", "залишивши людей", "джерело —",
+    "відновили автомобільний рух", "відновили рух", "пошкодженим унаслідок",
+    "тимчасовою схемою", "віцепрем'єр", "демонтували одну колію",
+    "об'їзд пошкоджен", "заявили , що", "заявили, що",
     # Channel-advertising posts ask readers to subscribe to many channels.
     "подпишитесь", "подписывайтесь", "канал своего региона",
     "выберете канал", "другой город",
@@ -383,14 +388,26 @@ def extract_event(
             region_hint=region_hint,
         )
     prefer_country = default_country.value if default_country != Country.OTHER else None
-    location = _location(text, default_country, region_hint)
+    # Strip oblast/region names before locality lookup: "Запорожская область"
+    # must never become a locality marker (e.g. historic "Александровск" with
+    # alias "Запорожье"), while raw_text keeps the original source wording.
+    from .gazetteer import find_explicit_regions
+    explicit_regions = find_explicit_regions(text)
+    cleaned = text
+    for name in set(explicit_regions):
+        if len(name) >= 5:
+            cleaned = re.sub(re.escape(name), " ", cleaned, flags=re.IGNORECASE)
+    location = _location(
+        cleaned, default_country,
+        region_hint or (explicit_regions[0] if explicit_regions else ""),
+    )
     country, region, lat, lon = (
         location["country"], location["region"], location["lat"], location["lon"]
     )
     metadata: dict = {"scope": location["scope"]}
     if location["district"]:
         metadata["district"] = location["district"]
-    locations = find_locations(text, region, prefer_country=prefer_country)
+    locations = find_locations(cleaned, region, prefer_country=prefer_country)
     city = location.get("city")
     if city and not any(item["name"] == city.name for item in locations):
         locations.insert(0, {
@@ -587,7 +604,11 @@ def extract_event(
                 if any(re.search(kw, lower) for kw in keywords):
                     event_type, subtype, confidence = candidate_type, candidate_sub, candidate_conf
                     break
-            if event_type is None:
+            maritime_keywords = ['беки', 'бэк', 'морское', 'беспилотное судно']
+            if any(re.search(kw, lower) for kw in maritime_keywords):
+                event_type = EventType.MARITIME
+                subtype = EventSubtype.BEK
+            else:
                 if any(re.search(pattern, lower) for pattern in AIR_ALERT):
                     event_type, subtype, confidence = EventType.AIR_RAID_ALERT, EventSubtype.UNKNOWN, 0.6
                 else:
