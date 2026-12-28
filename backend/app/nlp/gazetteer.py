@@ -1033,6 +1033,9 @@ class Locality:
 # Coordinates: OpenStreetMap (ODbL); they anchor the icon, while shading uses
 # the containing district polygon.
 LOCALITIES: tuple[Locality, ...] = (
+    Locality("Светлодолинск", ("светлодолинск", "світлодолинськ",
+                               "світлодолинське", "свитлодолынске"),
+             "Запорожская область", "Токмакский район", 47.0815, 35.5110),
     Locality("Погар", ("погар", "погара", "погаре"), "Брянская область",
              "Погарский район", 52.5543, 33.2637),
     Locality("Климово", ("климово", "климова"), "Брянская область",
@@ -1178,19 +1181,28 @@ def find_settlement(
         by_name, _ = _settlement_index()
         key = re.sub(r"[^\w\s\-]", " ", normalize_text(name or "")).strip()
         matches = [m for m in matches if key in {normalize_text(a) for a in m["n"]}]
-    if not matches and fuzzy and region:
-        # One-character transliteration/typo tolerance for long names, only
-        # inside the declared region (e.g. Новоселидовка ~ Новоселівка).
+    target_region = canonical_region(region) if region else ""
+
+    def in_region(entry: dict) -> bool:
+        return not target_region or canonical_region(entry.get("r") or "") == target_region
+
+    # A name can exist in several oblasts (Новобогдановка in Запорожская and
+    # Николаевская). Exact matches outside the declared region must not block
+    # a fuzzy/transliteration match inside it.
+    def add_fuzzy() -> None:
         key = normalize_text(name or "")
-        if len(key) >= 10:
-            by_name, _ = _settlement_index()
-            for alias, entries in by_name.items():
-                if len(alias) >= 10 and alias[:6] == key[:6] \
-                        and SequenceMatcher(None, alias, key).ratio() >= 0.85:
-                    matches.extend(entries)
+        if len(key) < 7 or not region:
+            return
+        by_name, _ = _settlement_index()
+        for alias, entries in by_name.items():
+            if (len(alias) >= 7 and alias[:5] == key[:5]
+                    and SequenceMatcher(None, alias, key).ratio() >= 0.82):
+                matches.extend(e for e in entries if in_region(e))
+
+    if fuzzy and region and not any(in_region(m) for m in matches):
+        add_fuzzy()
     if not matches:
         return None
-    target_region = canonical_region(region) if region else ""
     def acceptable(entry: dict) -> bool:
         entry_region = canonical_region(entry.get("r") or "")
         if target_region and entry_region != target_region:
