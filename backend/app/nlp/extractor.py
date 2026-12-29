@@ -33,6 +33,9 @@ PATTERNS: list[tuple[EventType, EventSubtype, tuple[str, ...], float]] = [
       "закрыт.*мост", "перекрытие.*мост"), 0.85),
     (EventType.STRIKE, EventSubtype.ARTILLERY,
      ("артобстрел", "артиллери", "артилерій", "обстріл", "artillery", "обстрел"), 0.8),
+    # Live explosion/strike reports from any country (e.g. «💥 Вознесенськ/р-н - вибухи»).
+    (EventType.STRIKE, EventSubtype.UNKNOWN,
+     ("💥", "вибух", "взрыв", "приліт", "прилёт", "прилет"), 0.8),
     (EventType.OTHER, EventSubtype.BALLOON,
      ("малоразмерн.*шар", "воздушн.*шар", "аэростат", "balloon",
       "мвш", "мрш", "опасность по мвш", "тревога по мрш"), 0.8),
@@ -176,6 +179,7 @@ _LIVE_ALERT_RE = re.compile(
     r"небезпека по|повітряна тривога|загроза|оголошено|бпла\s+курсом|"
     r"бпла\s+(?:летит|летить|движется|рухається|замечен|наближається)|"
     r"бпла\s*[—–-]\s*[а-яіїєґ]|підтверджень\s*:\s*\d|подтверждений\s*:\s*\d|"
+    r"💥|вибух|взрыв|приліт|прилёт|прилет|"
     r"ракет\w*\s+(?:летит|летить|курсом)|фиксац\w*\s+бпла|"
     r" air raid|inbound|курсом на|в направлении|в напрямку",
     re.IGNORECASE,
@@ -208,9 +212,16 @@ def informational_flags(text: str) -> tuple[bool, bool]:
         info_only = True
     if lower.count("рублей") >= 3 or lower.count("грн") >= 3:
         info_only = True
+    has_primary_threat = any(
+        re.search(pattern, lower) for pattern in (
+            "бпла", "fpv", "фпв", "бэк", "безэкипажн", "ракет", "шахед",
+            "уаб", "уав", "мвш", "мрш", "вибух", "взрыв", "дрон", "нептун",
+            "авиаци", "авиац", "обстріл", "обстрел",
+        )
+    )
     pvo_work = any(
         phrase in lower for phrase in ("работа пво", "пво работает", "работа зенит")
-    ) and not any(
+    ) and not has_primary_threat and not any(
         word in lower for word in ("сбит", "перехват", "уничтожен", "поразил")
     )
     return info_clear or info_only or pvo_work, info_clear
@@ -602,6 +613,18 @@ def extract_event(
                 if any(re.search(keyword, lower) for keyword in keywords):
                     event_type, subtype = candidate_type, candidate_sub
                     break
+        if (
+            not cancelling and event_type != EventType.AIR_DEFENSE
+            and (any(word in lower for word in SHOOTDOWN_WORDS)
+                 or any(word in lower for word in AIR_DEFENSE_WORDS))
+        ):
+            # «Сбитие / работа ПВО» is a backdrop badge beneath the primary
+            # БПЛА/FPV/УАБ/БЭК/ракета/авиация/МВШ/ПКР icon, never its replacement.
+            metadata["air_defense"] = True
+            metadata["defense_work"] = True
+            metadata["defense_target"] = (
+                "rocket" if any(word in lower for word in ROCKET_WORDS) else "uav"
+            )
         confidence = 0.85 if chain.phase == "start" else 0.9
     else:
         cancelling = any(word in lower for word in ALL_CLEAR)
@@ -652,6 +675,13 @@ def extract_event(
                 metadata["defense_work"] = True
                 metadata["fade"] = "timeout"
             elif defense and event_type != EventType.AIR_DEFENSE:
+                # ПВО work is a backdrop badge on top of the primary designation
+                # (БПЛА/FPV/УАБ/БЭК/ракета/авиация/МВШ/ПКР), never replacing it.
+                metadata["air_defense"] = True
+                metadata["defense_work"] = True
+                metadata["defense_target"] = (
+                    "rocket" if any(word in lower for word in ROCKET_WORDS) else "uav"
+                )
                 metadata["fade"] = "timeout"
             else:
                 metadata["fade"] = "explicit"

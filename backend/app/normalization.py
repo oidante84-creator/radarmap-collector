@@ -573,7 +573,7 @@ def normalize(raw: RawEvent) -> Event:
     # Final cleanup: drop oblast/region names mistaken for localities,
     # merge spelling variants, and snap a single named village onto its
     # exact coordinates (no duplicate icons offset from the settlement).
-    from .nlp.gazetteer import find_explicit_regions, phonetic_key
+    from .nlp.gazetteer import find_explicit_regions, phonetic_key, same_region
     mentioned_regions = list(find_explicit_regions(raw.raw_text or ""))
     if region:
         mentioned_regions.append(region)
@@ -588,9 +588,10 @@ def normalize(raw: RawEvent) -> Event:
             if any(
                 haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 1
                 or (
-                    haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 8
+                    haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 30
                     and phonetic_key(str(item.get("name") or ""))
                     == phonetic_key(str(x.get("name") or ""))
+                    and same_region(str(item.get("region") or ""), str(x.get("region") or ""))
                 )
                 for x in unique
             ):
@@ -615,6 +616,18 @@ def normalize(raw: RawEvent) -> Event:
                 or (phonetic_key(str(item.get("name") or "")),
                     round(float(item["lat"]), 2), round(float(item["lon"]), 2)) in target_keys
             ]
+            # When exact localities are named, an unmentioned district centre
+            # (e.g. «Чаплынский район» for «дорога Чаплынка - Новоалексеевка»)
+            # must not add a stray icon offset from the reported places.
+            if any(item.get("type") == "locality" for item in unique):
+                unique = [
+                    item for item in unique
+                    if not (
+                        item.get("type") == "district"
+                        and re.search(r"район|округ|р-н", str(item.get("name") or ""), re.I)
+                        and phonetic_key(str(item.get("name") or "")) not in raw_key
+                    )
+                ]
         if len(unique) > 1:
             # The locality coinciding with the event's coordinates is the
             # primary named place: keep it first so its exact position wins.
@@ -625,7 +638,8 @@ def normalize(raw: RawEvent) -> Event:
             )
             if primary is not None:
                 unique = [primary] + [item for item in unique if item is not primary]
-        if len(unique) == 1 and unique[0].get("type") == "locality":
+        if (len(unique) == 1 and unique[0].get("type") == "locality"
+                and not metadata.get("geo_source")):
             place = unique[0]
             if haversine_km(lat, lon, place["lat"], place["lon"]) < 30:
                 lat, lon = float(place["lat"]), float(place["lon"])

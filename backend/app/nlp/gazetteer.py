@@ -1363,6 +1363,10 @@ def find_named_localities(
     # world-wide news.
     for match in words:
         word = match.group(0)
+        # «Миколаївщина», «Херсонщина», «Запорожская» are region adjectives,
+        # not settlements — they can match historic aliases (Верноленинск).
+        if re.search(r"щина|област|край|республ|район", word, re.IGNORECASE):
+            continue
         settlement = find_settlement(word, target_region or None,
                                      exact_only=exact_only or not target_region)
         if settlement is None:
