@@ -106,6 +106,7 @@ LBS_LINE: tuple[tuple[float, float], ...] = (
 
 _ROAD_CACHE: list[dict] | None = None
 _GRAPH_CACHE: tuple[list[tuple[float, float]], list[tuple[int, int, float]]] | None = None
+_OSRM_CACHE: dict[tuple, list[list[float]]] = {}
 
 
 def _haversine(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -192,18 +193,48 @@ def _shortest_road(a: tuple[float, float], b: tuple[float, float]) -> list[list[
                 dist[v] = nd
                 prev[v] = u
                 heapq.heappush(heap, (nd, v))
-    if dst not in prev:
-        return None
+    if dst not in prev or _haversine(a, nodes[src]) > 35 or _haversine(b, nodes[dst]) > 35:
+        return _osrm_road(a, b)
     path = [dst]
     while path[-1] != src:
         path.append(prev[path[-1]])
     path.reverse()
-    # Straight distance must be close to the road distance; otherwise the two
-    # places are not linked by any embedded road corridor.
-    if _haversine(a, nodes[src]) > 35 or _haversine(b, nodes[dst]) > 35:
-        return None
     coords = [[a[0], a[1]]] + [[nodes[i][0], nodes[i][1]] for i in path] + [[b[0], b[1]]]
     return _dedupe_coords(coords)
+
+
+def _osrm_road(a: tuple[float, float], b: tuple[float, float]) -> list[list[float]] | None:
+    """Fetch real road bends from OSRM for pairs outside the embedded network.
+
+    Cached in memory for the lifetime of the collector; offline apps silently
+    fall back to the embedded road graph.
+    """
+    key = (round(a[0], 3), round(a[1], 3), round(b[0], 3), round(b[1], 3))
+    if key in _OSRM_CACHE:
+        return _OSRM_CACHE[key]
+    if _haversine(a, b) > 250:
+        return None
+    try:
+        import json as _json
+        import urllib.request
+        url = (
+            "https://router.project-osrm.org/route/v1/driving/"
+            f"{a[1]},{a[0]};{b[1]},{b[0]}?overview=simplified&geometries=geojson"
+        )
+        with urllib.request.urlopen(url, timeout=2.5) as resp:
+            data = _json.load(resp)
+        if data.get("code") == "Ok" and data.get("routes"):
+            coords = data["routes"][0]["geometry"]["coordinates"]
+            # OSRM returns [lon, lat]; simplify to keep the payload compact.
+            latlon = _dedupe_coords([[float(lat), float(lon)] for lon, lat in coords])
+            if len(latlon) > 30:
+                latlon = [latlon[i] for i in range(0, len(latlon), max(1, len(latlon) // 30))] + [latlon[-1]]
+            _OSRM_CACHE[key] = latlon
+            return latlon
+    except Exception:
+        pass
+    _OSRM_CACHE[key] = []
+    return None
 
 
 def _dedupe_coords(coords: list[list[float]]) -> list[list[float]]:
@@ -377,7 +408,7 @@ def route_geometry(
 
     # 1b) «Межводное- Черноморское Вдоль трассы ...» — an explicit pair of
     #     localities linked by a dash with a route phrase in the message.
-    if ALONG_ROUTE_RE.search(text or ""):
+    if ROUTE_WORD_RE.search(text or "") or ALONG_ROUTE_RE.search(text or ""):
         for match in ANY_PAIR_RE.finditer(text or ""):
             a = _resolve_place(match.group(1), region, country)
             b = _resolve_place(match.group(2), region, country)
