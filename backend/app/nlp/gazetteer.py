@@ -1335,12 +1335,17 @@ def find_named_localities(
     # but skip fuzzy declensions to avoid incidental noise.
     exact_only = len(found) >= 2
     words = list(re.finditer(r"[А-Яа-яІіЇїЄєҐґA-Za-z\-]{4,}", text))
-    def to_locality(entry: dict) -> Locality | None:
+    def to_locality(entry: dict, matched_word: str = "") -> Locality | None:
         region = canonical_region(entry.get("r") or "")
         if target_region and not same_region(region, target_region):
             return None
+        wanted = normalize_text(matched_word)
+        name = next(
+            (alias for alias in entry["n"] if normalize_text(alias) == wanted),
+            entry["n"][0],
+        )
         return Locality(
-            name=entry["n"][0], aliases=tuple(entry["n"]),
+            name=name, aliases=tuple(entry["n"]),
             region=region, district="",
             lat=float(entry["y"]), lon=float(entry["x"]),
         )
@@ -1370,7 +1375,7 @@ def find_named_localities(
         # Include every exact same-name settlement in the declared region so a
         # parenthetical hint («Піски (Запоріжжя)») can disambiguate them later.
         exact_entries = [
-            to_locality(entry) for entry in by_name.get(normalize_text(word), ())
+            to_locality(entry, word) for entry in by_name.get(normalize_text(word), ())
         ] if target_region else []
         exact_entries = [loc for loc in exact_entries if loc is not None]
         if exact_entries:
