@@ -117,7 +117,10 @@ MONEY_MARKS = (
     "тинькофф", "донат", "поддержать",
 )
 
-ALL_CLEAR = ("отбой", "отмена опасности", "всё чисто", "все чисто", "разрешение")
+ALL_CLEAR = (
+    "отбой", "отмена опасности", "всё чисто", "все чисто", "разрешение",
+    "відбій", "скасовано", "знято тривогу",
+)
 AIR_ALERT = ("воздушная тревога", "воздушн.* тревог", "signal", "air raid",
              "тревог", "тривог", "небезпека", "загроз")
 AIR_DEFENSE_WORDS = ("пво", "сбил", "сбиты", "перехват", "работа зениток",
@@ -739,7 +742,7 @@ def extract_event(
             metadata["cancel_threat"] = "artillery"
         elif "бэк" in lower or "безэкипажн" in lower:
             metadata["cancel_threat"] = "maritime"
-        elif "бпла" in lower or "дрон" in lower or "беспилотник" in lower:
+        elif "бпла" in lower or "дрон" in lower or "беспилотник" in lower or "відбій" in lower or "тривог" in lower:
             metadata["cancel_threat"] = "uav"
         if any(word in lower for word in (
             "по всем ранее объявленным регионам", "все регионы", "по всей стране",

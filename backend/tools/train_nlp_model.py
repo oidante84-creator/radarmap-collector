@@ -196,11 +196,17 @@ def load_template_corpus(boost: float = 2.0, max_hits: int = 20) -> list[dict]:
 
 def split(corpus: list[dict]) -> tuple[list[int], list[int]]:
     """Split by event id so messages from one chain never cross the boundary."""
-    event_ids = sorted({item["event_id"] for item in corpus})
+    event_ids = sorted({
+        item.get("event_id") or "text-" + str(abs(hash(item["text"])) % (10 ** 10))
+        for item in corpus
+    })
     random.Random(23).shuffle(event_ids)
     held = set(event_ids[: max(1, len(event_ids) // 5)])
-    train = [i for i, item in enumerate(corpus) if item["event_id"] not in held]
-    test = [i for i, item in enumerate(corpus) if item["event_id"] in held]
+    def key(item: dict) -> str:
+        return item.get("event_id") or "text-" + str(abs(hash(item["text"])) % (10 ** 10))
+
+    train = [i for i, item in enumerate(corpus) if key(item) not in held]
+    test = [i for i, item in enumerate(corpus) if key(item) in held]
     return train, test
 
 
@@ -302,9 +308,15 @@ def main() -> int:
     parser.add_argument("--template-boost", type=float, default=2.0)
     parser.add_argument("--extra-corpus", nargs="*", default=[],
                         help="JSONL files with newly labelled messages from monitoring")
+    parser.add_argument("--no-db", action="store_true",
+                        help="train only on synthetic labels and --extra-corpus")
     args = parser.parse_args()
 
-    corpus, stats = load_corpus(args.db)
+    if args.no_db:
+        corpus, stats = [], {"messages": 0, "unique_texts": 0, "informational": 0,
+                             "cancellation": 0, "kinds": {}, "countries": {}}
+    else:
+        corpus, stats = load_corpus(args.db)
     for extra_path in args.extra_corpus:
         try:
             with open(extra_path, encoding="utf-8") as stream:

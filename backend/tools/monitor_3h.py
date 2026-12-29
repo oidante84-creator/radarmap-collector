@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import json
 import subprocess
@@ -54,11 +55,26 @@ SNAPSHOT_URL = (
 
 
 def fetch_snapshot(client: httpx.Client) -> tuple[str, dict]:
-    """Fetch the encrypted snapshot directly (no GitHub API rate limit)."""
+    """Fetch the freshest encrypted snapshot (Contents API, fallback raw CDN)."""
     import hashlib
-    r = client.get(SNAPSHOT_URL, headers={"Cache-Control": "no-cache"}, timeout=60)
-    r.raise_for_status()
-    raw = r.content
+    import time as _time
+    headers = {"Cache-Control": "no-cache"}
+    if READ_TOKEN:
+        headers["Authorization"] = f"Bearer {READ_TOKEN}"
+    raw = None
+    try:
+        r = client.get(
+            f"{API}/contents/data/snapshot.json.enc?ref=gh-pages&t={int(_time.time())}",
+            headers=headers, timeout=30,
+        )
+        r.raise_for_status()
+        raw = base64.b64decode(r.json()["content"])
+    except Exception as exc:
+        log(f"Contents API fallback to raw: {exc}")
+        r = client.get(f"{SNAPSHOT_URL}?t={int(_time.time())}",
+                       headers={"Cache-Control": "no-cache"}, timeout=60)
+        r.raise_for_status()
+        raw = r.content
     sha = hashlib.sha256(raw).hexdigest()[:10]
     plain = decrypt_bytes(raw)
     if plain[:2] == b"\x1f\x8b":
@@ -135,8 +151,14 @@ def label_new_messages(events: list[dict]) -> int:
                     continue
                 ev = normalize(raw)
                 meta = ev.metadata or {}
-                info = int(bool(meta.get("informational") or meta.get("feed_only")))
-                cancel = int(bool(meta.get("cancellation") or meta.get("clear_region")))
+                lowered = text.lower()
+                cancel = int(bool(meta.get("cancellation")) or any(
+                    phrase in lowered for phrase in (
+                        "отбой", "відбій", "скасовано", "снят", "все чисто",
+                        "всё чисто", "разрешено движение",
+                    )
+                ))
+                info = int(bool(meta.get("informational") or meta.get("feed_only")) or cancel)
                 kind = "other" if cancel else {
                     "air_raid_alert": "air_raid_alert",
                     "uav_sighting": "uav_sighting",
@@ -144,6 +166,7 @@ def label_new_messages(events: list[dict]) -> int:
                 }.get(ev.event_type.value, "other")
                 country = ev.country.value if ev.country.value in ("UA", "RU") else "UA"
                 item = {
+                    "event_id": "monitor-" + str(abs(hash(text)) % (10 ** 10)),
                     "text": text,
                     "informational": info,
                     "cancellation": cancel,
@@ -161,7 +184,7 @@ def retrain_model() -> None:
     out = BACKEND / "app" / "nlp" / "data" / "nlp_model.json"
     cmd = [
         sys.executable, str(BACKEND / "tools" / "train_nlp_model.py"),
-        "--db", str(BACKEND / "data" / "events.db"),
+        "--no-db",
         "--out", str(out),
     ]
     if CORPUS.is_file():

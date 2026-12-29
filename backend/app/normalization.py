@@ -609,34 +609,35 @@ def normalize(raw: RawEvent) -> Event:
         # Drop alias-only matches that are not named in the message and lie far
         # from the primary coordinate (e.g. «Запорізька область» matching the
         # historic name «Александровск», or «Черноморское» matching «Істочне»).
-        if not _NEARBY_RE.search(raw.raw_text or ""):
-            raw_key = phonetic_key(raw.raw_text or "")
-            target_keys = {
-                (phonetic_key(str(t.get("name") or "")),
-                 round(float(t["lat"]), 2), round(float(t["lon"]), 2))
-                for t in (metadata.get("direction_targets") or [])
-                if isinstance(t, dict) and t.get("lat") is not None
-            }
+        raw_key = phonetic_key(raw.raw_text or "")
+        nearby_mode = bool(_NEARBY_RE.search(raw.raw_text or ""))
+        target_keys = {
+            (phonetic_key(str(t.get("name") or "")),
+             round(float(t["lat"]), 2), round(float(t["lon"]), 2))
+            for t in (metadata.get("direction_targets") or [])
+            if isinstance(t, dict) and t.get("lat") is not None
+        }
+        unique = [
+            item for item in unique
+            if (nearby_mode and item.get("type") == "district")
+            or haversine_km(item["lat"], item["lon"], lat, lon) < 60
+            or (len(phonetic_key(str(item.get("name") or ""))) >= 5
+                and phonetic_key(str(item.get("name") or "")) in raw_key)
+            or (phonetic_key(str(item.get("name") or "")),
+                round(float(item["lat"]), 2), round(float(item["lon"]), 2)) in target_keys
+        ]
+        # When exact localities are named, an unmentioned district centre
+        # (e.g. «Чаплынский район» for «дорога Чаплынка - Новоалексеевка»)
+        # must not add a stray icon offset from the reported places.
+        if not nearby_mode and any(item.get("type") == "locality" for item in unique):
             unique = [
                 item for item in unique
-                if haversine_km(item["lat"], item["lon"], lat, lon) < 60
-                or (len(phonetic_key(str(item.get("name") or ""))) >= 5
-                    and phonetic_key(str(item.get("name") or "")) in raw_key)
-                or (phonetic_key(str(item.get("name") or "")),
-                    round(float(item["lat"]), 2), round(float(item["lon"]), 2)) in target_keys
+                if not (
+                    item.get("type") == "district"
+                    and re.search(r"район|округ|р-н", str(item.get("name") or ""), re.I)
+                    and phonetic_key(str(item.get("name") or "")) not in raw_key
+                )
             ]
-            # When exact localities are named, an unmentioned district centre
-            # (e.g. «Чаплынский район» for «дорога Чаплынка - Новоалексеевка»)
-            # must not add a stray icon offset from the reported places.
-            if any(item.get("type") == "locality" for item in unique):
-                unique = [
-                    item for item in unique
-                    if not (
-                        item.get("type") == "district"
-                        and re.search(r"район|округ|р-н", str(item.get("name") or ""), re.I)
-                        and phonetic_key(str(item.get("name") or "")) not in raw_key
-                    )
-                ]
         if len(unique) > 1:
             # The locality coinciding with the event's coordinates is the
             # primary named place: keep it first so its exact position wins.

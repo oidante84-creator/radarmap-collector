@@ -283,7 +283,9 @@ def same_region(left: str, right: str) -> bool:
 
 def canonical_region(name: str) -> str:
     """Unify region names from different languages into one canonical key."""
-    key = normalize_text(name.strip())
+    key = normalize_text((name or "").strip())
+    if not key:
+        return ""
     if key in _NORMALIZED_ALIASES:
         return _NORMALIZED_ALIASES[key]
     # Prefer the base name of composite labels ("Киевская область / Киев")
