@@ -209,13 +209,11 @@ class EventRepository:
         created = match is None
         if match is not None and (
             event.metadata.get("informational") or event.metadata.get("feed_only")
-        ):
-            # An informational publication merged into an existing chain must
-            # keep that chain feed-only (never a threat marker, never faded by
-            # alert TTLs).
-            meta = dict(match.metadata_ or {})
-            meta.update({"informational": True, "no_map": True, "feed_only": True})
-            match.metadata_ = meta
+        ) and not (match.metadata_ or {}).get("informational"):
+            # An informational publication must never remove an already active
+            # threat marker/area shading by flipping the chain to feed-only.
+            # Only a chain that was itself feed-only stays feed-only.
+            pass
         if match is None:
             match = EventRow(
                 id=event.id,
@@ -533,19 +531,27 @@ class EventRepository:
                 EventRow.subtype.in_(["cruise_missile", "ballistic", "kab"]),
                 EventRow.dedup_key.startswith("missile|"),
             ))
+        elif cancel_threat == "maritime":
+            query = query.where(or_(
+                EventRow.event_type == EventType.MARITIME.value,
+                EventRow.subtype == EventSubtype.BEK.value,
+                EventRow.chain_type == "bek_fix",
+            ))
         elif cancel_threat == "uav":
             query = query.where(or_(
                 EventRow.event_type.in_([
                     EventType.UAV_SIGHTING.value,
                     EventType.AIR_RAID_ALERT.value,
+                    EventType.MARITIME.value,
                 ]),
                 EventRow.chain_type.in_([
                     "uav_district_danger",
                     "uav_area_alert",
                     "attention_area",
                     "attention_icon",
+                    "bek_fix",
                 ]),
-                EventRow.subtype.in_(["fpv", "shahed"]),
+                EventRow.subtype.in_(["fpv", "shahed", "bek"]),
                 EventRow.dedup_key.startswith("uav|"),
             ))
         if not event.metadata.get("cancel_all"):

@@ -175,6 +175,7 @@ _LIVE_ALERT_RE = re.compile(
     r"опасность по|тревога по|ракетная опасность|воздушная тревога|"
     r"небезпека по|повітряна тривога|загроза|оголошено|бпла\s+курсом|"
     r"бпла\s+(?:летит|летить|движется|рухається|замечен|наближається)|"
+    r"бпла\s*[—–-]\s*[а-яіїєґ]|підтверджень\s*:\s*\d|подтверждений\s*:\s*\d|"
     r"ракет\w*\s+(?:летит|летить|курсом)|фиксац\w*\s+бпла|"
     r" air raid|inbound|курсом на|в направлении|в напрямку",
     re.IGNORECASE,
@@ -260,6 +261,16 @@ def _location(text: str, default_country: Country, region_hint: str = "") -> dic
         # Михайловский район Рязанской области just because the stem matched.
         district = None
     place = find_place(text)
+    nearby = re.search(
+        r"и\s+близлежащ|и\s+ближайш|та\s+прилегл", text, re.IGNORECASE
+    )
+    if localities and nearby:
+        # «Уютное Витино ... Евпатория и близлежащие»: the locality named
+        # immediately before the phrase anchors the cluster, not an incidental
+        # smaller village listed earlier.
+        before = [item for item in localities if item[1] < nearby.start()]
+        if before:
+            localities = [max(before, key=lambda item: item[1])]
     if localities:
         locality = localities[0][0]
         region = canonical_region(locality.region)
@@ -369,9 +380,11 @@ def extract_event(
     ua_sources = (
         "kpszsu", "monitor_uk", "eradarrua", "povitryanatrivogaaa",
         "deepstateua", "ukrpravda_news", "suspilnenews", "truexanewsua",
+        "neptun.in.ua", "bplaalert", "alerts.com.ua", "svo_lbs",
     )
-    if default_country == Country.RU and any(
-        token in (source or "").lower() for token in ua_sources
+    if default_country == Country.RU and (
+        any(token in (source or "").lower() for token in ua_sources)
+        or re.search(r"страна:\s*ua\b|country:\s*ua\b", text, re.IGNORECASE)
     ):
         default_country = Country.UA
     published = parse_published(text)
@@ -608,7 +621,8 @@ def extract_event(
             if any(re.search(kw, lower) for kw in maritime_keywords):
                 event_type = EventType.MARITIME
                 subtype = EventSubtype.BEK
-            else:
+                confidence = max(confidence, 0.8)
+            elif event_type is None:
                 if any(re.search(pattern, lower) for pattern in AIR_ALERT):
                     event_type, subtype, confidence = EventType.AIR_RAID_ALERT, EventSubtype.UNKNOWN, 0.6
                 else:
@@ -654,6 +668,8 @@ def extract_event(
             metadata["cancel_threat"] = "cab"
         elif "арт" in lower or "обстрел" in lower:
             metadata["cancel_threat"] = "artillery"
+        elif "бэк" in lower or "безэкипажн" in lower:
+            metadata["cancel_threat"] = "maritime"
         elif "бпла" in lower or "дрон" in lower or "беспилотник" in lower:
             metadata["cancel_threat"] = "uav"
         if any(word in lower for word in (

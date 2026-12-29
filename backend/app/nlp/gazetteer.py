@@ -268,6 +268,19 @@ REGION_ALIASES: dict[str, str] = {
 _NORMALIZED_ALIASES = {normalize_text(alias): value for alias, value in REGION_ALIASES.items()}
 
 
+_CRIMEA_NAMES = frozenset({"Республика Крым", "Автономная Республика Крым", "Крым"})
+
+
+def same_region(left: str, right: str) -> bool:
+    """True for identical or peninsula-equivalent region labels (UA/RU Крым)."""
+    a, b = canonical_region(left or ""), canonical_region(right or "")
+    if not a or not b:
+        return True
+    if a == b:
+        return True
+    return a in _CRIMEA_NAMES and b in _CRIMEA_NAMES
+
+
 def canonical_region(name: str) -> str:
     """Unify region names from different languages into one canonical key."""
     key = normalize_text(name.strip())
@@ -650,6 +663,8 @@ def find_explicit_regions(text: str) -> list[str]:
 # Regions treated as Russian territory by this project (per the project brief).
 RU_DISPUTED_REGIONS = {
     "Автономная Республика Крым",
+    "Республика Крым",
+    "Крым",
     "Луганская Народная Республика",
     "Донецкая Народная Республика",
     "Херсонская область",
@@ -1118,57 +1133,113 @@ LOCALITIES: tuple[Locality, ...] = (
 )
 
 
+_LAT_TO_CYR = {
+    "a": "а", "b": "б", "c": "ц", "d": "д", "e": "е", "f": "ф", "g": "г",
+    "h": "г", "i": "и", "j": "й", "k": "к", "l": "л", "m": "м", "n": "н",
+    "o": "о", "p": "п", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
+    "v": "в", "w": "в", "x": "кс", "y": "и", "z": "з",
+}
+
+
+def phonetic_key(text: str) -> str:
+    """Canonical RU/UA/Latin key so «Юріївка» ~ «Юрьевка» ~ «Yurivka»."""
+    value = normalize_text(text or "")
+    for latin, cyr in (("kh", "х"), ("sh", "ш"), ("ch", "ч"), ("zh", "ж"),
+                       ("ts", "ц"), ("iu", "ю"), ("ia", "я"), ("ye", "е"),
+                       ("yi", "и"), ("ie", "е")):
+        value = value.replace(latin, cyr)
+    value = "".join(_LAT_TO_CYR.get(ch, ch) for ch in value)
+    value = value.replace("ь", "").replace("ъ", "")
+    value = value.replace("овка", "евка").replace("ивка", "евка")
+    value = value.replace("ив", "ев").replace("ие", "е")
+    return re.sub(r"и+", "и", value)
+
+
 @lru_cache(maxsize=1)
 def _settlement_index() -> tuple[dict[str, tuple], dict[str, tuple]]:
     """GeoNames UA/RU settlements with Cyrillic aliases and canonical oblasts."""
-    path = Path(__file__).resolve().parent.parent / "data" / "localities_geo.json.gz"
+    base = Path(__file__).resolve().parent.parent / "data"
+    entries: list[dict] = []
     try:
-        with gzip.open(path, "rt", encoding="utf-8") as stream:
-            entries = json.load(stream)
+        with gzip.open(base / "localities_geo.json.gz", "rt", encoding="utf-8") as stream:
+            entries.extend(json.load(stream))
     except (OSError, ValueError):
-        return {}, {}
+        pass
+    extra = base / "extra_localities.json"
+    if extra.is_file():
+        try:
+            existing = {
+                (normalize_text(alias), canonical_region(e.get("r") or ""))
+                for e in entries for alias in e["n"]
+            }
+            for item in json.loads(extra.read_text(encoding="utf-8")):
+                canonical = canonical_region(item.get("r") or "")
+                if not any(
+                    (normalize_text(a), canonical) in existing for a in item["n"]
+                ):
+                    entries.append(item)
+        except (OSError, ValueError):
+            pass
     by_name: dict[str, list[dict]] = {}
     by_stem: dict[str, list[dict]] = {}
+    by_phonetic: dict[str, list[dict]] = {}
     for entry in entries:
-        canonical = canonical_region(entry.get("r") or entry.get("region") or "")
         names = {
             normalize_text(alias) for alias in entry["n"]
             if len(normalize_text(alias)) >= 4
         }
         names.add(normalize_text(entry["n"][0]))
+        phonetic = {phonetic_key(alias) for alias in entry["n"] if len(alias) >= 4}
         for key in names:
             bucket = by_name.setdefault(key, [])
-            bucket.append(entry)
+            if entry not in bucket:
+                bucket.append(entry)
             for stem_key in (key[:6], key[:5]):
                 stem_bucket = by_stem.setdefault(stem_key, [])
                 if entry not in stem_bucket:
                     stem_bucket.append(entry)
+        for key in phonetic:
+            if len(key) >= 4:
+                bucket = by_phonetic.setdefault(key, [])
+                if entry not in bucket:
+                    bucket.append(entry)
     # Larger settlements first within each bucket.
-    for bucket in list(by_name.values()) + list(by_stem.values()):
+    for bucket in list(by_name.values()) + list(by_stem.values()) + list(by_phonetic.values()):
         bucket.sort(key=lambda item: (-int(item.get("p") or 0), item["n"][0]))
-    return by_name, {key: tuple(v) for key, v in by_stem.items()}
+    return by_name, {"__phonetic__": by_phonetic,
+                     **{key: tuple(v) for key, v in by_stem.items()}}
 
 
 def _settlement_matches(name: str) -> list[dict]:
-    """Exact name or declension/stem match against the settlement index."""
+    """Exact name, declension/stem or RU/UA/Latin phonetic match."""
     by_name, by_stem = _settlement_index()
     key = re.sub(r"[^\w\s\-]", " ", normalize_text(name or "")).strip()
     key = re.sub(r"\s+(село|селище|смт|місто|город|посёлок|деревня|громада|район)$", "", key).strip()
     if len(key) < 4:
         return []
-    exact = by_name.get(key)
-    if exact:
-        return list(exact)
-    if len(key) < 5:
-        return []
-    candidates = list({id(entry): entry for stem in (key[:6], key[:5])
-                       for entry in by_stem.get(stem, ())}.values())
-    stems = {key[:-n] for n in range(4) if len(key) - n >= 6}
-    return [
-        entry for entry in candidates
-        if any(alias == key or any(alias.startswith(stem) for stem in stems)
-               for alias in (normalize_text(a) for a in entry["n"]) if len(alias) >= 5)
-    ]
+    merged: dict[int, tuple[int, dict]] = {}
+    # Tier 0: exact normalized alias; tier 1: RU/UA/Latin phonetic alias;
+    # tier 2: conservative stem/declension prefix. Exact names always beat
+    # incidental prefix collisions (e.g. «Черноморское» vs «Черновицкая»).
+    for entry in by_name.get(key, ()):
+        merged[id(entry)] = (0, entry)
+    phonetic = by_stem.get("__phonetic__", {}).get(phonetic_key(key))
+    if phonetic:
+        for entry in phonetic:
+            merged.setdefault(id(entry), (1, entry))
+    if len(key) >= 5:
+        candidates = [entry for stem in (key[:6], key[:5])
+                      for entry in by_stem.get(stem, ())]
+        stems = {key[:-n] for n in range(3) if len(key) - n >= 7}
+        for entry in candidates:
+            if any(alias == key or any(alias.startswith(stem) for stem in stems)
+                   for alias in (normalize_text(a) for a in entry["n"]) if len(alias) >= 5):
+                merged.setdefault(id(entry), (2, entry))
+    result = sorted(
+        merged.values(),
+        key=lambda pair: (pair[0], -int(pair[1].get("p") or 0), pair[1]["n"][0]),
+    )
+    return [entry for _, entry in result]
 
 
 def find_settlement(
@@ -1184,7 +1255,7 @@ def find_settlement(
     target_region = canonical_region(region) if region else ""
 
     def in_region(entry: dict) -> bool:
-        return not target_region or canonical_region(entry.get("r") or "") == target_region
+        return not target_region or same_region(entry.get("r") or "", target_region)
 
     # A name can exist in several oblasts (Новобогдановка in Запорожская and
     # Николаевская). Exact matches outside the declared region must not block
@@ -1205,7 +1276,7 @@ def find_settlement(
         return None
     def acceptable(entry: dict) -> bool:
         entry_region = canonical_region(entry.get("r") or "")
-        if target_region and entry_region != target_region:
+        if target_region and not same_region(entry_region, target_region):
             return False
         if prefer_country == "UA" and not (
             entry.get("c") == "UA" or entry_region in UA_REGIONS
@@ -1266,7 +1337,7 @@ def find_named_localities(
     words = list(re.finditer(r"[А-Яа-яІіЇїЄєҐґA-Za-z\-]{4,}", text))
     def to_locality(entry: dict) -> Locality | None:
         region = canonical_region(entry.get("r") or "")
-        if target_region and region != target_region:
+        if target_region and not same_region(region, target_region):
             return None
         return Locality(
             name=entry["n"][0], aliases=tuple(entry["n"]),

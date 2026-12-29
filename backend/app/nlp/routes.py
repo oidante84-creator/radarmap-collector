@@ -77,6 +77,15 @@ PAIR_WORD_RE = re.compile(
     rf"трасс[аыиуе]?\s+({PLACE})\s*(?:[-–—→]|->|\s+на\s+|\s+до\s+)\s*({PLACE})",
     re.IGNORECASE,
 )
+# «Межводное- Черноморское Вдоль трассы...»: the route word may follow the pair.
+ANY_PAIR_RE = re.compile(
+    rf"(?<![\w\-])({PLACE}(?:\s+{PLACE})?)\s*[-–—→]\s*({PLACE})",
+    re.IGNORECASE,
+)
+ALONG_ROUTE_RE = re.compile(
+    r"вдоль\s+трасс[аыиуе]|по\s+трасс[аыиуе]|на\s+трасс[аыиуе]|через\s+трасс[аыиуе]",
+    re.IGNORECASE,
+)
 DIRECTION_RE = re.compile(
     rf"(?:в\s+направлении|у\s+напрямку|по\s+направлению)\s+({PLACE}(?:\s+{PLACE})?)",
     re.IGNORECASE,
@@ -365,6 +374,20 @@ def route_geometry(
             coords = _shortest_road((p1.lat, p1.lon), (p2.lat, p2.lon))
             if coords:
                 return {"name": f"трасса {p1.name} — {p2.name}", "coords": coords}
+
+    # 1b) «Межводное- Черноморское Вдоль трассы ...» — an explicit pair of
+    #     localities linked by a dash with a route phrase in the message.
+    if ALONG_ROUTE_RE.search(text or ""):
+        for match in ANY_PAIR_RE.finditer(text or ""):
+            a = _resolve_place(match.group(1), region, country)
+            b = _resolve_place(match.group(2), region, country)
+            if a is None or b is None:
+                continue
+            if _haversine((a.lat, a.lon), (b.lat, b.lon)) < 2:
+                continue
+            coords = _shortest_road((a.lat, a.lon), (b.lat, b.lon))
+            if coords:
+                return {"name": f"трасса {a.name} — {b.name}", "coords": coords}
 
     # 2) «трасса ... в направлении <город или район>» / «Трасса Р-28 в направлении ...»
     direction = DIRECTION_RE.search(text or "")
