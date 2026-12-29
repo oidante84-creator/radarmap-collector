@@ -47,21 +47,23 @@ def log(msg: str) -> None:
         stream.write(line + "\n")
 
 
-def latest_commit(client: httpx.Client) -> str:
-    r = client.get(f"{API}/commits?sha=gh-pages&per_page=1", timeout=30)
-    r.raise_for_status()
-    return r.json()[0]["sha"]
+SNAPSHOT_URL = (
+    "https://raw.githubusercontent.com/oidante84-creator/radarmap-data/"
+    "gh-pages/data/snapshot.json.enc"
+)
 
 
-def fetch_snapshot(client: httpx.Client, sha: str) -> dict:
-    r = client.get(f"{API}/contents/data?ref={sha}", timeout=30)
+def fetch_snapshot(client: httpx.Client) -> tuple[str, dict]:
+    """Fetch the encrypted snapshot directly (no GitHub API rate limit)."""
+    import hashlib
+    r = client.get(SNAPSHOT_URL, headers={"Cache-Control": "no-cache"}, timeout=60)
     r.raise_for_status()
-    enc = next(item for item in r.json() if item["name"] == "snapshot.json.enc")
-    raw = client.get(enc["download_url"], timeout=60).content
+    raw = r.content
+    sha = hashlib.sha256(raw).hexdigest()[:10]
     plain = decrypt_bytes(raw)
     if plain[:2] == b"\x1f\x8b":
         plain = gzip.decompress(plain)
-    return json.loads(plain)
+    return sha, json.loads(plain)
 
 
 def check_events(events: list[dict]) -> list[dict]:
@@ -206,11 +208,10 @@ def main() -> int:
     with httpx.Client(timeout=30) as client:
         while time.monotonic() < end:
             try:
-                sha = latest_commit(client)
+                sha, data = fetch_snapshot(client)
                 if sha != last_sha:
                     last_sha = sha
                     stats["commits"] += 1
-                    data = fetch_snapshot(client, sha)
                     events = data.get("events") or []
                     stats["snapshots"] += 1
                     stats["events"] = len(events)

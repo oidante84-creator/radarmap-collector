@@ -579,6 +579,15 @@ def normalize(raw: RawEvent) -> Event:
         mentioned_regions.append(region)
     locations = metadata.get("locations")
     if isinstance(locations, list) and locations:
+        # When several gazetteer entries share a name inside one oblast
+        # (e.g. «Піски (Запоріжжя)»), prefer the one nearest the event's
+        # primary coordinates so a distant same-named village is not added.
+        locations = sorted(
+            locations,
+            key=lambda item: haversine_km(
+                lat, lon, float(item["lat"]), float(item["lon"])
+            ) if isinstance(item, dict) and item.get("lat") is not None else 1e9,
+        )
         unique: list[dict] = []
         for item in locations:
             if not isinstance(item, dict) or item.get("lat") is None:
@@ -588,7 +597,7 @@ def normalize(raw: RawEvent) -> Event:
             if any(
                 haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 1
                 or (
-                    haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 30
+                    haversine_km(item["lat"], item["lon"], x["lat"], x["lon"]) < 200
                     and phonetic_key(str(item.get("name") or ""))
                     == phonetic_key(str(x.get("name") or ""))
                     and same_region(str(item.get("region") or ""), str(x.get("region") or ""))

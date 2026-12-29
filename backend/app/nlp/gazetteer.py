@@ -1367,6 +1367,20 @@ def find_named_localities(
         # not settlements — they can match historic aliases (Верноленинск).
         if re.search(r"щина|област|край|республ|район", word, re.IGNORECASE):
             continue
+        # Include every exact same-name settlement in the declared region so a
+        # parenthetical hint («Піски (Запоріжжя)») can disambiguate them later.
+        exact_entries = [
+            to_locality(entry) for entry in by_name.get(normalize_text(word), ())
+        ] if target_region else []
+        exact_entries = [loc for loc in exact_entries if loc is not None]
+        if exact_entries:
+            for loc in exact_entries:
+                key = (normalize_text(loc.name), round(loc.lat, 2), round(loc.lon, 2))
+                if key in known:
+                    continue
+                known.add(key)
+                found.append((loc, match.start()))
+            continue
         settlement = find_settlement(word, target_region or None,
                                      exact_only=exact_only or not target_region)
         if settlement is None:

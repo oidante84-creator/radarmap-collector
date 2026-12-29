@@ -329,6 +329,52 @@ def _road_toward_lbs(
     return best
 
 
+_CODE_CHAIN_RE = re.compile(
+    r"\b([МMРRНHТTЕE])\s*[-–]\s*(\d{2,3})\b",
+    re.IGNORECASE,
+)
+
+
+def _route_code_chain(text: str, region: str, country: str | None) -> dict | None:
+    """«Р-280 Червоное Поле - Осипенко - Приморск - ...»: follow the chain."""
+    match = _CODE_CHAIN_RE.search(text or "")
+    if not match:
+        return None
+    code = match.group(1).upper() + "-" + match.group(2)
+    tail = (text or "")[match.end():]
+    # Stop at region label / alert wording.
+    tail = re.split(
+        r"(?:опасность|тревога|фиксац|бпла|бэк|запорожская|херсонская|"
+        r"днепропетровская|республика|область|край|рф|украина|мск)",
+        tail, maxsplit=1, flags=re.IGNORECASE,
+    )[0]
+    parts = [p.strip(" .,:;-–—\n\t") for p in re.split(r"[-–—,]|\s+", tail) if p.strip(" .,:;-–—\n\t")]
+    resolved: list = []
+    for part in parts:
+        if len(part) < 4:
+            continue
+        place = _resolve_place(part, region, country)
+        if place is None:
+            continue
+        if resolved and abs(resolved[-1].lat - place.lat) < 0.005 and abs(resolved[-1].lon - place.lon) < 0.005:
+            continue
+        resolved.append(place)
+        if len(resolved) >= 10:
+            break
+    if len(resolved) < 2:
+        return None
+    coords: list[list[float]] = []
+    for a, b in zip(resolved, resolved[1:]):
+        seg = _shortest_road((a.lat, a.lon), (b.lat, b.lon))
+        if not seg:
+            return None
+        coords.extend(seg if not coords else seg[1:])
+    coords = _dedupe_coords(coords)
+    if len(coords) < 4:
+        return None
+    return {"name": f"{code} · {resolved[0].name} — {resolved[-1].name}", "coords": coords}
+
+
 def is_route_alert(text: str, metadata: dict | None = None) -> bool:
     """True for a danger/alert report mentioning a highway/route."""
     meta = metadata or {}
@@ -405,6 +451,12 @@ def route_geometry(
             coords = _shortest_road((p1.lat, p1.lon), (p2.lat, p2.lon))
             if coords:
                 return {"name": f"трасса {p1.name} — {p2.name}", "coords": coords}
+
+    # 1a) «Р-280 Червоное Поле - Осипенко - ...» — named highway with an
+    #     explicit chain of localities along it.
+    chained = _route_code_chain(text or "", region, country)
+    if chained:
+        return chained
 
     # 1b) «Межводное- Черноморское Вдоль трассы ...» — an explicit pair of
     #     localities linked by a dash with a route phrase in the message.

@@ -264,6 +264,45 @@ def _location(text: str, default_country: Country, region_hint: str = "") -> dic
         # Омская область just because the district stem "полтав" matched.
         district = None
     localities = find_named_localities(text, hint)
+    # «Піски (Запоріжжя)»: a parenthetical city disambiguates same-named
+    # villages inside one oblast — prefer the candidate nearest that city.
+    paren = re.search(r"\(([А-Яа-яІіЇїЄєA-Za-z\-]{4,})\)", text)
+    if paren and localities:
+        from .gazetteer import phonetic_key
+        anchor = geocode_point(paren.group(1), hint or (located[0] if located else None), prefer_country)
+        if anchor is not None:
+            localities.sort(
+                key=lambda item: (
+                    math.hypot(item[0].lat - anchor[0], item[0].lon - anchor[1]),
+                    item[1],
+                )
+            )
+            deduped: list[tuple] = []
+            seen_keys: set[str] = set()
+            for item in localities:
+                key = phonetic_key(item[0].name)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                deduped.append(item)
+            localities = deduped
+            # The world city index may hold the same village at more accurate
+            # coordinates than the coarse GeoNames settlement index.
+            city_hint = find_city_in_text(
+                text, prefer_country, hint or (located[0] if located else None)
+            )
+            if city_hint is not None and localities:
+                from .gazetteer import Locality
+                if phonetic_key(city_hint.name) == phonetic_key(localities[0][0].name):
+                    d_city = math.hypot(city_hint.lat - anchor[0], city_hint.lon - anchor[1])
+                    d_loc = math.hypot(localities[0][0].lat - anchor[0],
+                                       localities[0][0].lon - anchor[1])
+                    if d_city < d_loc:
+                        localities = [(Locality(
+                            city_hint.name, (city_hint.name,),
+                            hint or (located[0] if located else None), "",
+                            city_hint.lat, city_hint.lon,
+                        ), localities[0][1])]
     if (
         localities and district
         and canonical_region(district.region) != canonical_region(localities[0][0].region)
