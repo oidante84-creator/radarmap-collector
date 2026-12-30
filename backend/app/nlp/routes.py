@@ -440,7 +440,7 @@ def route_geometry(
     if pair:
         a = _resolve_place(pair.group(1), region, country)
         b = _resolve_place(pair.group(2), region, country)
-        if a is not None and b is not None:
+        if a is not None and b is not None and _haversine((a.lat, a.lon), (b.lat, b.lon)) >= 2:
             coords = _shortest_road((a.lat, a.lon), (b.lat, b.lon))
             if coords:
                 return {"name": f"трасса {a.name} — {b.name}", "coords": coords}
@@ -464,9 +464,7 @@ def route_geometry(
         for match in ANY_PAIR_RE.finditer(text or ""):
             a = _resolve_place(match.group(1), region, country)
             b = _resolve_place(match.group(2), region, country)
-            if a is None or b is None:
-                continue
-            if _haversine((a.lat, a.lon), (b.lat, b.lon)) < 2:
+            if a is None or b is None or _haversine((a.lat, a.lon), (b.lat, b.lon)) < 2:
                 continue
             coords = _shortest_road((a.lat, a.lon), (b.lat, b.lon))
             if coords:
