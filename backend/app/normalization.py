@@ -337,7 +337,15 @@ def _exact_locality(text: str, region: str, country: Country,
     best = None
     best_rank = None
     for word in re.findall(r"[А-Яа-яІіЇїЄєҐґA-Za-z][А-Яа-яІіЇїЄєҐґA-Za-z\-]{2,}", text):
-        if re.search(r"щина|област|край|республ|район|плавн|заповідник|пам'ятник", word, re.IGNORECASE):
+        # Only capitalized proper nouns; skip region adjectives and common
+        # nouns («атаки» happened to match a village in Moldova).
+        if not word[0].isupper():
+            continue
+        if re.search(
+            r"щина|област|край|республ|район|плавн|заповідник|пам'ятник|"
+            r"ская|ська|зька|ский|ський|зький|ской|атаки|вибух|удар",
+            word, re.IGNORECASE,
+        ):
             continue
         pk = phonetic_key(word)
         for entry in phonetic_index.get(pk, ()):
