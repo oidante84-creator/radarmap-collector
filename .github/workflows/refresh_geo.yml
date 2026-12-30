@@ -1,0 +1,66 @@
+name: Refresh htmlweb.ru/geo bundle and retrain LLM
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: refresh-geo
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install deps
+        run: pip install -q httpx
+      - name: Download htmlweb.ru/geo settlement bundle + synonyms
+        if: ${{ secrets.HTMLWEB_GEO_KEY != '' }}
+        env:
+          HTMLWEB_GEO_KEY: ${{ secrets.HTMLWEB_GEO_KEY }}
+          PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+        run: |
+          python tools/fetch_htmlweb_geo.py \
+            --push-repo oidante84-creator/radarmap-collector \
+            --token "$PUBLIC_REPO_TOKEN"
+      - name: Retrain tiny LLM with htmlweb-derived labelled examples
+        env:
+          PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+        run: |
+          python tools/train_nlp_model.py --no-db \
+            --out app/nlp/data/nlp_model.json \
+            --extra-corpus tools/llm_corpus.jsonl \
+            tools/htmlweb_llm_corpus.jsonl
+          python - <<'PY'
+          import base64, json, urllib.request, os
+          token = os.environ["PUBLIC_REPO_TOKEN"]
+          repo = "oidante84-creator/radarmap-collector"
+          path = "app/nlp/data/nlp_model.json"
+          content = base64.b64encode(open(path, "rb").read()).decode()
+          def api(m, p, payload=None):
+              req = urllib.request.Request("https://api.github.com" + p,
+                  data=json.dumps(payload).encode() if payload else None, method=m,
+                  headers={"Authorization": f"Bearer {token}",
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json", "User-Agent": "RadarMap"})
+              with urllib.request.urlopen(req, timeout=120) as r: return json.load(r)
+          ref = api("GET", f"/repos/{repo}/git/ref/heads/main")["object"]["sha"]
+          blob = api("POST", f"/repos/{repo}/git/blobs", {"content": content, "encoding": "base64"})
+          tree = api("POST", f"/repos/{repo}/git/trees",
+                     {"base_tree": ref, "tree": [{"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]}]})
+          commit = api("POST", f"/repos/{repo}/git/commits",
+                       {"message": "Retrain LLM with htmlweb.ru/geo + live corpus", "tree": tree["sha"], "parents": [ref]})
+          api("PATCH", f"/repos/{repo}/git/refs/heads/main", {"sha": commit["sha"]})
+          PY
