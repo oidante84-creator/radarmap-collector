@@ -79,6 +79,10 @@ NEW_LABELLED_EXAMPLES = (
      0, 0, "uav_sighting", "UA"),
     ("Фиксация БПЛА · Днепропетровская область, Nikopol",
      0, 0, "uav_sighting", "UA"),
+    ("Фиксация БПЛА · Черниговская область, Chernihiv",
+     0, 0, "uav_sighting", "UA"),
+    ("Ракетная опасность · Сумская область, Sumy",
+     0, 0, "missile_threat", "UA"),
 )
 
 

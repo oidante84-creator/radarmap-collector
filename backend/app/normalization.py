@@ -323,28 +323,46 @@ def _bek_sea_point(
     return best
 
 
-def _exact_locality(text: str, region: str, country: Country):
+def _exact_locality(text: str, region: str, country: Country,
+                    near: tuple[float, float] | None = None):
     """Strictly resolve a settlement whose name literally appears in the text."""
-    from .nlp.gazetteer import find_settlement, phonetic_key
+    from .nlp.gazetteer import (
+        Locality, find_explicit_regions, phonetic_key, same_region, _settlement_index,
+    )
     if not text:
         return None
+    text_regions = list(find_explicit_regions(text))
+    _, by_stem = _settlement_index()
+    phonetic_index = by_stem.get("__phonetic__", {})
     best = None
     best_rank = None
-    for word in re.findall(r"[А-Яа-яІіЇїЄєҐґA-Za-z][А-Яа-яІіЇїЄєҐґA-Za-z\-]{3,}", text):
+    for word in re.findall(r"[А-Яа-яІіЇїЄєҐґA-Za-z][А-Яа-яІіЇїЄєҐґA-Za-z\-]{2,}", text):
         if re.search(r"щина|област|край|республ|район|плавн|заповідник|пам'ятник", word, re.IGNORECASE):
             continue
-        loc = find_settlement(word, region or None, country.value, exact_only=True)
-        if loc is None:
-            continue
         pk = phonetic_key(word)
-        alias_keys = [phonetic_key(alias) for alias in loc.aliases]
-        if pk not in alias_keys:
-            continue
-        # Prefer exact primary name over historical/secondary aliases.
-        primary = 0 if pk == alias_keys[0] else 1
-        rank = (primary, -len(pk))
-        if best_rank is None or rank < best_rank:
-            best_rank, best = rank, loc
+        for entry in phonetic_index.get(pk, ()):
+            alias_keys = [phonetic_key(alias) for alias in entry["n"]]
+            if pk not in alias_keys:
+                continue
+            entry_region = entry.get("r") or ""
+            in_declared = same_region(entry_region, region) if region else False
+            in_text = any(same_region(entry_region, tr) for tr in text_regions)
+            # Region match in the message wins, then exact primary name,
+            # then population (larger town over same-named small village).
+            dist = haversine_km(near[0], near[1], float(entry["y"]), float(entry["x"])) if near else 999.0
+            # When several same-named villages share a region, prefer curated
+            # coordinates, then population, then proximity to the radar point.
+            rank = (0 if in_text else 1, 0 if in_declared else 1,
+                    0 if pk == alias_keys[0] else 1,
+                    0 if entry.get("_curated") else 1,
+                    round(dist / 25.0),
+                    -int(entry.get("p") or 0))
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best = Locality(
+                    entry["n"][0], tuple(entry["n"]), entry_region, "",
+                    float(entry["y"]), float(entry["x"]),
+                )
     return best
 
 
@@ -453,7 +471,7 @@ def normalize(raw: RawEvent) -> Event:
     # A named settlement in the text wins over a coarse radar point that may
     # sit over a nearby nature reserve, river or road (e.g. «Nikopol» must not
     # land in «Никопольские плавни»). Direction reports keep their origin point.
-    exact = _exact_locality(raw.raw_text or "", region, raw.country)
+    exact = _exact_locality(raw.raw_text or "", region, raw.country, (lat, lon))
     if (exact is not None and lat is not None and lon is not None
             and not metadata.get("direction_report")
             and haversine_km(lat, lon, exact.lat, exact.lon) > 2):

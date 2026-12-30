@@ -276,7 +276,8 @@ def same_region(left: str, right: str) -> bool:
     a, b = canonical_region(left or ""), canonical_region(right or "")
     if not a or not b:
         return True
-    if a == b:
+    a_base, b_base = a.split(" / ")[0], b.split(" / ")[0]
+    if a == b or a_base == b_base:
         return True
     return a in _CRIMEA_NAMES and b in _CRIMEA_NAMES
 
@@ -1152,9 +1153,13 @@ def phonetic_key(text: str) -> str:
         value = value.replace(latin, cyr)
     value = "".join(_LAT_TO_CYR.get(ch, ch) for ch in value)
     value = value.replace("ь", "").replace("ъ", "")
-    value = value.replace("овка", "евка").replace("ивка", "евка")
-    value = value.replace("ив", "ев").replace("ие", "е")
-    return re.sub(r"и+", "и", value)
+    value = re.sub(r"и+", "и", value)
+    # Village suffix normalisation only for long names, so short city names
+    # like «Київ» → «кив» are not mangled into «кев».
+    if len(value) >= 7:
+        value = value.replace("овка", "евка").replace("ивка", "евка")
+        value = value.replace("ив", "ев").replace("ие", "е")
+    return value
 
 
 @lru_cache(maxsize=1)
@@ -1170,16 +1175,9 @@ def _settlement_index() -> tuple[dict[str, tuple], dict[str, tuple]]:
     extra = base / "extra_localities.json"
     if extra.is_file():
         try:
-            existing = {
-                (normalize_text(alias), canonical_region(e.get("r") or ""))
-                for e in entries for alias in e["n"]
-            }
             for item in json.loads(extra.read_text(encoding="utf-8")):
-                canonical = canonical_region(item.get("r") or "")
-                if not any(
-                    (normalize_text(a), canonical) in existing for a in item["n"]
-                ):
-                    entries.append(item)
+                item["_curated"] = True
+                entries.append(item)
         except (OSError, ValueError):
             pass
     by_name: dict[str, list[dict]] = {}
@@ -1201,13 +1199,16 @@ def _settlement_index() -> tuple[dict[str, tuple], dict[str, tuple]]:
                 if entry not in stem_bucket:
                     stem_bucket.append(entry)
         for key in phonetic:
-            if len(key) >= 4:
+            if len(key) >= 3:
                 bucket = by_phonetic.setdefault(key, [])
                 if entry not in bucket:
                     bucket.append(entry)
     # Larger settlements first within each bucket.
     for bucket in list(by_name.values()) + list(by_stem.values()) + list(by_phonetic.values()):
-        bucket.sort(key=lambda item: (-int(item.get("p") or 0), item["n"][0]))
+        bucket.sort(key=lambda item: (
+            0 if item.get("_curated") else 1,
+            -int(item.get("p") or 0), item["n"][0],
+        ))
     return by_name, {"__phonetic__": by_phonetic,
                      **{key: tuple(v) for key, v in by_stem.items()}}
 
@@ -1373,9 +1374,13 @@ def find_named_localities(
     # world-wide news.
     for match in words:
         word = match.group(0)
-        # «Миколаївщина», «Херсонщина», «Запорожская» are region adjectives,
-        # not settlements — they can match historic aliases (Верноленинск).
-        if re.search(r"щина|област|край|республ|район", word, re.IGNORECASE):
+        # «Миколаївщина», «Дніпропетровська», «Запорожская» are region
+        # adjectives, not settlements — they can match city stems (Дніпро)
+        # or historic aliases (Верноленинск).
+        if re.search(
+            r"щина|област|край|республ|район|ська|зька|ський|зький|ская|ский|ской$",
+            word, re.IGNORECASE,
+        ):
             continue
         # Include every exact same-name settlement in the declared region so a
         # parenthetical hint («Піски (Запоріжжя)») can disambiguate them later.
