@@ -245,6 +245,29 @@ def test_road_between_chaplynka_and_novoalekseevka():
     assert "Чаплынский район" not in names
 
 
+def test_fixations_snap_to_exact_named_locality():
+    from app.schemas import EventSubtype, RawEvent
+
+    cases = [
+        ("FPV-дрон — Корабел, Херсонська область. Підтверджень: 1.",
+         (46.6265, 32.4445), 46.6188, 32.5796),
+        ("Фиксация БПЛА · Кировоградская область, Vilshanka",
+         (48.1403, 30.16), 48.2342, 30.8728),
+        ("Фиксация БПЛА · Днепропетровская область, Nikopol",
+         (47.525, 34.36), 47.5683, 34.3913),
+    ]
+    for text, radar, lat, lon in cases:
+        raw = RawEvent(
+            event_type=EventType.UAV_SIGHTING,
+            subtype=EventSubtype.RECONNAISSANCE,
+            country=Country.UA, region="", lat=radar[0], lon=radar[1],
+            source="neptun.in.ua", raw_text=text,
+            metadata={"geo_source": True}, timestamp=NOW, confidence=0.7,
+        )
+        ev = normalize(raw)
+        assert abs(ev.lat - lat) < 0.01 and abs(ev.lon - lon) < 0.01, text
+
+
 def test_bek_cancellation_targets_maritime_markers():
     from app.database import SessionLocal, Base, engine
     from app.repository import EventRepository

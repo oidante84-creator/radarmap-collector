@@ -323,6 +323,31 @@ def _bek_sea_point(
     return best
 
 
+def _exact_locality(text: str, region: str, country: Country):
+    """Strictly resolve a settlement whose name literally appears in the text."""
+    from .nlp.gazetteer import find_settlement, phonetic_key
+    if not text:
+        return None
+    best = None
+    best_rank = None
+    for word in re.findall(r"[А-Яа-яІіЇїЄєҐґA-Za-z][А-Яа-яІіЇїЄєҐґA-Za-z\-]{3,}", text):
+        if re.search(r"щина|област|край|республ|район|плавн|заповідник|пам'ятник", word, re.IGNORECASE):
+            continue
+        loc = find_settlement(word, region or None, country.value, exact_only=True)
+        if loc is None:
+            continue
+        pk = phonetic_key(word)
+        alias_keys = [phonetic_key(alias) for alias in loc.aliases]
+        if pk not in alias_keys:
+            continue
+        # Prefer exact primary name over historical/secondary aliases.
+        primary = 0 if pk == alias_keys[0] else 1
+        rank = (primary, -len(pk))
+        if best_rank is None or rank < best_rank:
+            best_rank, best = rank, loc
+    return best
+
+
 def to_utc(value: datetime) -> datetime:
     """Return an aware UTC datetime (SQLite drops offsets, so normalize first)."""
     if value.tzinfo is None:
@@ -424,6 +449,16 @@ def normalize(raw: RawEvent) -> Event:
             # Keep the source country label (UA/RU) even for disputed regions.
             if zone["district"]:
                 metadata.setdefault("district", zone["district"])
+
+    # A named settlement in the text wins over a coarse radar point that may
+    # sit over a nearby nature reserve, river or road (e.g. «Nikopol» must not
+    # land in «Никопольские плавни»). Direction reports keep their origin point.
+    exact = _exact_locality(raw.raw_text or "", region, raw.country)
+    if (exact is not None and lat is not None and lon is not None
+            and not metadata.get("direction_report")
+            and haversine_km(lat, lon, exact.lat, exact.lon) > 2):
+        lat, lon = float(exact.lat), float(exact.lon)
+        metadata["snapped_to_locality"] = exact.name
 
     # Universal local-binding guardian for every source and every country:
     # a report naming localities, districts, raion references or direction

@@ -1220,15 +1220,16 @@ def _settlement_matches(name: str) -> list[dict]:
     if len(key) < 4:
         return []
     merged: dict[int, tuple[int, dict]] = {}
-    # Tier 0: exact normalized alias; tier 1: RU/UA/Latin phonetic alias;
-    # tier 2: conservative stem/declension prefix. Exact names always beat
-    # incidental prefix collisions (e.g. «Черноморское» vs «Черновицкая»).
+    # Tier 0: exact match to the entry's PRIMARY name (never a historical or
+    # nature-reserve alias); tier 1: exact secondary alias; tier 2: RU/UA/Latin
+    # phonetic alias; tier 3: conservative stem/declension prefix.
     for entry in by_name.get(key, ()):
-        merged[id(entry)] = (0, entry)
+        primary = normalize_text(entry["n"][0])
+        merged[id(entry)] = (0 if primary == key else 1, entry)
     phonetic = by_stem.get("__phonetic__", {}).get(phonetic_key(key))
     if phonetic:
         for entry in phonetic:
-            merged.setdefault(id(entry), (1, entry))
+            merged.setdefault(id(entry), (2, entry))
     if len(key) >= 5:
         candidates = [entry for stem in (key[:6], key[:5])
                       for entry in by_stem.get(stem, ())]
@@ -1236,7 +1237,7 @@ def _settlement_matches(name: str) -> list[dict]:
         for entry in candidates:
             if any(alias == key or any(alias.startswith(stem) for stem in stems)
                    for alias in (normalize_text(a) for a in entry["n"]) if len(alias) >= 5):
-                merged.setdefault(id(entry), (2, entry))
+                merged.setdefault(id(entry), (3, entry))
     result = sorted(
         merged.values(),
         key=lambda pair: (pair[0], -int(pair[1].get("p") or 0), pair[1]["n"][0]),
@@ -1251,9 +1252,11 @@ def find_settlement(
     """Resolve a settlement/village name, preferring the declared region."""
     matches = _settlement_matches(name)
     if exact_only:
-        by_name, _ = _settlement_index()
-        key = re.sub(r"[^\w\s\-]", " ", normalize_text(name or "")).strip()
-        matches = [m for m in matches if key in {normalize_text(a) for a in m["n"]}]
+        key = phonetic_key(name)
+        matches = [
+            m for m in matches
+            if any(phonetic_key(alias) == key for alias in m["n"])
+        ]
     target_region = canonical_region(region) if region else ""
 
     def in_region(entry: dict) -> bool:

@@ -116,11 +116,29 @@ def check_events(events: list[dict]) -> list[dict]:
             ]
             if far and "близлежащ" not in raw.lower():
                 issues.append({"type": "far_duplicate_locations", "title": title, "names": far})
-        # 4) Exact named locality with oblast-centre coordinates (wrong place).
-        if meta.get("no_map") and meta.get("informational"):
+        # 4) Exact named locality accuracy: the main icon must sit on the
+        #    settlement named in the message, not on a nearby village/reserve.
+        if meta.get("no_map") or meta.get("informational"):
             continue
         if lat == 44.95 and lon == 34.1 and ("Керчь" in raw or "Черноморское" in raw):
             issues.append({"type": "crimea_centre_override", "title": title})
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and (
+            "—" in raw or " - " in raw or "," in raw
+        ):
+            from app.normalization import _exact_locality
+            from app.schemas import Country
+            country = Country(e.get("country") or "RU")
+            exact = _exact_locality(raw, e.get("region") or "", country)
+            if exact is not None:
+                dist = haversine_km(lat, lon, exact.lat, exact.lon)
+                if dist > 15 and not meta.get("direction_report") and not meta.get("route_line"):
+                    issues.append({
+                        "type": "locality_mismatch", "title": title,
+                        "expected": exact.name, "expected_lat": exact.lat,
+                        "expected_lon": exact.lon, "actual_lat": lat,
+                        "actual_lon": lon, "distance_km": round(dist, 1),
+                        "raw": raw[:140],
+                    })
     return issues
 
 
