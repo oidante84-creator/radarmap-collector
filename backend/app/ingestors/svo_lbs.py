@@ -96,7 +96,7 @@ class SvoLbsIngestor(Ingestor):
                 return []
         except Exception as exc:
             logger.warning("svo-lbs fetch failed: %s", exc)
-            return []
+            return self._fallback_events()
 
         now = datetime.now(timezone.utc)
         events: list[RawEvent] = []
@@ -132,4 +132,41 @@ class SvoLbsIngestor(Ingestor):
                 },
             ))
         logger.info("svo-lbs: %d line segments", len(events))
+        return events
+
+    @staticmethod
+    def _fallback_events() -> list[RawEvent]:
+        """Offline/healthy fallback: bundled last known ЛБС geometry."""
+        import json
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parent.parent / "data" / "lbs_line.json"
+        if not path.is_file():
+            return []
+        try:
+            bundle = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        now = datetime.now(timezone.utc)
+        events: list[RawEvent] = []
+        for index, points in enumerate(bundle.get("segments") or []):
+            if len(points) < 2:
+                continue
+            events.append(RawEvent(
+                event_type=EventType.OTHER, subtype=EventSubtype.UNKNOWN,
+                country=Country.UA, external_id=f"svo-lbs-fallback-{index}",
+                region="", scope="line",
+                geometry=Geometry(type="LineString", coordinates=points),
+                description="Линия боевого разграничения",
+                source="svo-lbs", source_url=SvoLbsIngestor.source_site,
+                confidence=0.9, timestamp=now,
+                raw_text="Линия боевого разграничения (ЛБС)",
+                metadata={
+                    "map_layer": "lbs", "line_color": "#39ff14", "line_width": 2,
+                    "source_date": bundle.get("source_date", ""),
+                    "source_id": f"fallback-{index}",
+                    "fade": "timeout", "fade_ttl": 180,
+                },
+            ))
+        logger.info("svo-lbs fallback: %d line segments", len(events))
         return events

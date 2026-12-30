@@ -1251,6 +1251,22 @@ def find_settlement(
     exact_only: bool = False, fuzzy: bool = False,
 ) -> Locality | None:
     """Resolve a settlement/village name, preferring the declared region."""
+    # GitHub-hosted htmlweb.ru/geo bundle (curated exact coordinates) wins
+    # over phonetic GeoNames matches when the region agrees.
+    from .htmlweb_geo import lookup_local
+    hw = lookup_local(name, prefer_country or "", region or "")
+    if hw is not None and (
+        not region or same_region(hw.region, region) or not hw.region
+    ):
+        hw_region = canonical_region(hw.region.split(" (")[0]) or region or ""
+        aliases = tuple(dict.fromkeys([hw.name, hw.english] + list(
+            next((item["n"] for item in _settlement_matches(name)
+                  if canonical_region(item.get("r") or "") == canonical_region(hw_region)), [])
+        )))
+        return Locality(
+            name=hw.name, aliases=aliases, region=hw_region,
+            district="", lat=hw.lat, lon=hw.lon,
+        )
     matches = _settlement_matches(name)
     if exact_only:
         key = phonetic_key(name)
