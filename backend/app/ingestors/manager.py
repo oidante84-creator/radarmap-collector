@@ -228,6 +228,8 @@ class IngestorManager:
                     if (
                         os.environ.get("NLP_MODEL_DECISIONS", "false").lower() == "true"
                         and prediction.informational
+                        and raw.metadata.get("map_layer") != "lbs"
+                        and not (raw.geometry and raw.geometry.type == "LineString")
                         and not raw.metadata.get("informational")
                         and not raw.metadata.get("cancellation")
                         # The deterministic extractor already found an
