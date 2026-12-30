@@ -138,7 +138,16 @@ def write_plain(data_dir: Path, events: list, messages: list, manager: IngestorM
         if current is None or event.timestamp >= current.timestamp:
             unique[event.id] = event
     events = list(unique.values())
-    payload = [serialize(event, compact=True) for event in events]
+    # Precompute all icon/shading/route instructions on the GitHub collector so
+    # end devices just draw the ready-made snapshot.
+    from app.display import display_of
+    payload = []
+    for event in events:
+        item = serialize(event, compact=True)
+        meta = dict(item.get("metadata") or {})
+        meta["display"] = display_of(event)
+        item["metadata"] = meta
+        payload.append(item)
     data_dir.mkdir(parents=True, exist_ok=True)
     compressed = gzip.compress(
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
