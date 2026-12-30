@@ -268,6 +268,34 @@ def test_fixations_snap_to_exact_named_locality():
         assert abs(ev.lat - lat) < 0.01 and abs(ev.lon - lon) < 0.01, text
 
 
+def test_state_layer_markers_snap_to_named_place():
+    from app.database import SessionLocal, Base, engine
+    from app.models import StateRow
+    from app.repository import EventRepository
+
+    Base.metadata.create_all(bind=engine)
+    with SessionLocal() as db:
+        db.add(StateRow(
+            source="neptun.in.ua", geo_key="UA|Киевская область|Brovary",
+            threat="uav", scope="district", region="Киевская область",
+            district="Brovary", lat=50.60547, lon=30.98553,
+            stamp=NOW, fade_ttl=30.0,
+        ))
+        db.add(StateRow(
+            source="neptun.in.ua", geo_key="UA|Черниговская область|Chernihiv",
+            threat="uav", scope="district", region="Черниговская область",
+            district="Chernihiv", lat=51.40513, lon=30.80154,
+            stamp=NOW, fade_ttl=30.0,
+        ))
+        db.commit()
+        events = EventRepository(db)._state_events()
+        by_district = {e.metadata.get("district"): e for e in events}
+        assert abs(by_district["Brovary"].lat - 50.511) < 0.01
+        assert abs(by_district["Brovary"].lon - 30.7911) < 0.01
+        assert abs(by_district["Chernihiv"].lat - 51.5054) < 0.01
+        assert abs(by_district["Chernihiv"].lon - 31.2866) < 0.01
+
+
 def test_bek_cancellation_targets_maritime_markers():
     from app.database import SessionLocal, Base, engine
     from app.repository import EventRepository

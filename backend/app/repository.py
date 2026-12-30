@@ -690,6 +690,14 @@ class EventRepository:
             label = STATE_LABELS.get("bpla" if local_uav else threat, threat.replace("_", " ").title())
             place = f"{region}" + (f", {district}" if district else "")
             human_text = row.label or f"{label} · {place}"
+            # Source state layers (neptun.in.ua) carry a radar point that can
+            # sit tens of km from the named place. Snap state markers to the
+            # exact settlement named in `district`, like ordinary fixations.
+            if district:
+                from .normalization import _exact_locality
+                exact = _exact_locality(district, region, Country(country), (lat, lon))
+                if exact is not None and haversine_km(lat, lon, exact.lat, exact.lon) > 2:
+                    lat, lon = float(exact.lat), float(exact.lon)
             events.append(Event(
                 # Threat is part of the identity: a uav -> rocket upgrade is a
                 # new marker on the map and must blink as such.
